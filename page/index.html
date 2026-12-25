@@ -14,7 +14,7 @@
       <div class="hero-main">
         <div class="title-row">
           <h1>百轮守护</h1>
-          <span class="version-badge">v1.3.1</span>
+          <span class="version-badge">v1.3.2</span>
           <span id="status-pill" class="pill pill-on">已启用</span>
           <span id="autosave-badge" class="autosave-badge" aria-live="polite">更改自动保存</span>
         </div>
@@ -123,32 +123,35 @@
           <span>启用调用守护</span>
         </label>
       </div>
-      <p class="policy-desc">适合 Pirten 等限制单会话累计调用次数的供应商（503 重试与子代理均计入 100 次上限）。定时与按轮步长轮换标准 UUIDv7 会话标识重置计数。</p>
+      <p class="policy-desc">适合 Pirten 等同时考核单会话最少轮数（≥15 轮）与累计调用上限（≤100 次）的供应商。按稳定轮数步长轮换标准 UUIDv7 会话标识，折叠不再切碎会话。</p>
       <div id="call-provider-chips" class="chips" role="group" aria-label="按调用轮换的供应商"></div>
       <div class="field-grid">
         <div class="field">
-          <label for="call-rotate-minutes">定时轮换会话键</label>
+          <label for="call-rotate-turns">按轮数轮换会话标识</label>
           <div class="input-row">
-            <input type="number" id="call-rotate-minutes" min="3" max="60" step="1" value="15">
-            <span class="unit">分钟</span>
-          </div>
-          <p class="hint" id="call-time-hint"></p>
-        </div>
-        <div class="field">
-          <label for="call-rotate-turns">按轮数轮换会话键</label>
-          <div class="input-row">
-            <input type="number" id="call-rotate-turns" min="5" max="60" step="1" value="20">
+            <input type="number" id="call-rotate-turns" min="15" max="85" step="1" value="60">
             <span class="unit">轮</span>
           </div>
           <p class="hint" id="call-turn-hint"></p>
+        </div>
+        <div class="field">
+          <label for="call-rotate-minutes">定时兜底轮换（可选，0=关闭）</label>
+          <div class="input-row">
+            <input type="number" id="call-rotate-minutes" min="0" max="360" step="15" value="0">
+            <span class="unit">分钟</span>
+          </div>
+          <p class="hint" id="call-time-hint"></p>
         </div>
       </div>
       <div class="toggles-row">
         <label class="check-item">
           <input type="checkbox" id="call-fold-toggle" checked>
-          <span id="call-fold-label">长会话自动折叠历史（超过 80 轮或预计超 20 万 token 时生成锚点摘要，避免触发原生压缩报错）</span>
+          <span id="call-fold-label">长会话在轮换边界自动折叠历史（保留 20..79 轮与真实用户提问，超 24 万 token 兜底且不切新会话）</span>
         </label>
       </div>
+      <p class="hint call-qual-hint">
+        Pirten 开发者计划合格提示：单会话需完成 <strong>15–100 轮助手回复</strong>、包含 <strong>≥2 轮有效用户提问</strong> 并等待输出完整结束；尽量避免在 Pirten 上频繁派发短子代理或中途取消，且勿使用 <code>/compact</code>。
+      </p>
       <div class="header-sync-box">
         <div class="header-sync-head">
           <div class="header-sync-title">首次配置需同步 HTTP 会话请求头（一次性操作，无需重启 Magpie）</div>

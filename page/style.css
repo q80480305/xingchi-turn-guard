@@ -285,6 +285,9 @@ input[type="text"] {
   border: 1px solid rgba(245, 158, 11, 0.34);
   background: rgba(245, 158, 11, 0.06);
 }
+.call-qual-hint {
+  margin-top: 8px;
+}
 .header-sync-head {
   display: flex;
   flex-wrap: wrap;

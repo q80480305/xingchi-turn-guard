@@ -11,12 +11,13 @@ const DEFAULTS = {
   handoffKeepTurns: 12,
   openMindsTokenBudget: 260000,
   openMindsFoldStep: 50000,
-  callRotateMinutes: 15,
-  callRotateTurns: 20,
+  callPolicyVersion: 2,
+  callRotateMinutes: 0,
+  callRotateTurns: 60,
   callFoldEnabled: true,
   callFoldMaxTurns: 80,
-  callFoldKeepTurns: 30,
-  callFoldTokenBudget: 200000,
+  callFoldKeepTurns: 20,
+  callFoldTokenBudget: 240000,
   providers: ["xingchiapi"],
   hostPatterns: ["xingchiapi.com"],
   rotateCacheKey: true,
@@ -208,14 +209,24 @@ function syncModeUI() {
   const budget = tokenSetting("token-budget", DEFAULTS.openMindsTokenBudget)
   document.getElementById("token-hint").textContent =
     `以 OpenMinds 的 32 万上限为例，预留 ${(320000 - budget) / 10000} 万 token。`
-  const callMinutes = Math.max(3, Math.min(60, parseInt(document.getElementById("call-rotate-minutes").value, 10) || DEFAULTS.callRotateMinutes))
-  const callTurns = Math.max(5, Math.min(60, parseInt(document.getElementById("call-rotate-turns").value, 10) || DEFAULTS.callRotateTurns))
+  const parsedCallMinutes = parseInt(document.getElementById("call-rotate-minutes").value, 10)
+  const callMinutes = Number.isFinite(parsedCallMinutes)
+    ? (parsedCallMinutes <= 0 ? 0 : Math.max(15, Math.min(360, parsedCallMinutes)))
+    : DEFAULTS.callRotateMinutes
+  const parsedCallTurns = parseInt(document.getElementById("call-rotate-turns").value, 10)
+  const callTurns = Number.isFinite(parsedCallTurns)
+    ? Math.max(15, Math.min(85, parsedCallTurns))
+    : DEFAULTS.callRotateTurns
+  const keepMin = Math.max(15, Math.min(currentCallFoldKeepTurns, Math.max(15, 96 - callTurns)))
+  const keepMax = keepMin + callTurns - 1
   document.getElementById("call-time-hint").textContent =
-    `即使重试未推进轮数，每满 ${callMinutes} 分钟也会自动切换会话标识。`
+    callMinutes <= 0
+      ? "已关闭定时切分（推荐），避免健康会话在未满 15 轮时被时钟提前切碎。"
+      : `从会话创建起每满 ${callMinutes} 分钟兜底轮换（当前段未满 15 轮前暂缓切换）。`
   document.getElementById("call-turn-hint").textContent =
-    `每满 ${callTurns} 轮模型回复提前切换会话标识，防止突发高频调用撞上限。`
+    `每满 ${callTurns} 轮切换会话标识（建议 50–70 轮，确保远高于 15 轮合格线且留足重试余量不撞 100 次上限）。`
   document.getElementById("call-fold-label").textContent =
-    `长会话自动折叠历史（超过 ${currentCallFoldMaxTurns} 轮或预计超 ${Math.round(currentCallFoldTokenBudget / 10000)} 万 token 时生成锚点摘要，避免触发原生压缩报错）`
+    `长会话在轮换边界自动折叠历史（每段保持 ${keepMin}..${keepMax} 轮并保留真实用户提问，超 ${Math.round(currentCallFoldTokenBudget / 10000)} 万 token 时紧急兜底且不切新会话）`
 }
 
 function quoteShellArg(raw) {
@@ -369,7 +380,28 @@ function renderProviderChips() {
 }
 
 function fillForm(raw) {
-  const o = { ...DEFAULTS, ...(raw && typeof raw === "object" ? raw : {}) }
+  const src = raw && typeof raw === "object" ? raw : {}
+  const isLegacyCallDefaults =
+    !src.callPolicyVersion &&
+    parseInt(String(src.callRotateMinutes ?? ""), 10) === 15 &&
+    parseInt(String(src.callRotateTurns ?? ""), 10) === 20
+  const isLegacyFoldDefaults =
+    isLegacyCallDefaults &&
+    parseInt(String(src.callFoldKeepTurns ?? ""), 10) === 30 &&
+    parseInt(String(src.callFoldTokenBudget ?? ""), 10) === 200000
+  const o = {
+    ...DEFAULTS,
+    ...src,
+    ...(isLegacyCallDefaults ? {
+      callPolicyVersion: DEFAULTS.callPolicyVersion,
+      callRotateMinutes: DEFAULTS.callRotateMinutes,
+      callRotateTurns: DEFAULTS.callRotateTurns,
+    } : {}),
+    ...(isLegacyFoldDefaults ? {
+      callFoldKeepTurns: DEFAULTS.callFoldKeepTurns,
+      callFoldTokenBudget: DEFAULTS.callFoldTokenBudget,
+    } : {}),
+  }
   const mode = o.mode === "handoff" ? "handoff" : "checkpoint"
   document.getElementById("enabled-toggle").checked = o.enabled !== false && o.mode !== "paused"
   document.getElementById("turn-guard-toggle").checked = o.turnGuardEnabled !== false
@@ -396,11 +428,11 @@ function fillForm(raw) {
     : DEFAULTS.callFoldMaxTurns
   const parsedCallFoldKeep = parseInt(String(o.callFoldKeepTurns ?? ""), 10)
   currentCallFoldKeepTurns = Number.isFinite(parsedCallFoldKeep)
-    ? Math.max(4, Math.min(Math.max(4, currentCallFoldMaxTurns - 10), parsedCallFoldKeep))
+    ? Math.max(15, Math.min(Math.max(15, Math.min(45, currentCallFoldMaxTurns - 10)), parsedCallFoldKeep))
     : DEFAULTS.callFoldKeepTurns
   const parsedCallFoldBudget = parseInt(String(o.callFoldTokenBudget ?? ""), 10)
   currentCallFoldTokenBudget = Number.isFinite(parsedCallFoldBudget)
-    ? Math.max(80000, Math.min(300000, parsedCallFoldBudget))
+    ? Math.max(100000, Math.min(320000, parsedCallFoldBudget))
     : DEFAULTS.callFoldTokenBudget
   const providers = Array.isArray(o.providers) ? o.providers : DEFAULTS.providers
   document.getElementById("providers-input").value = providers.join(", ")
@@ -417,6 +449,7 @@ function fillForm(raw) {
   document.getElementById("hosts-input").value = (Array.isArray(o.hostPatterns) ? o.hostPatterns : DEFAULTS.hostPatterns).join(", ")
   syncModeUI()
   renderProviderChips()
+  return isLegacyCallDefaults || isLegacyFoldDefaults
 }
 
 function collectForm() {
@@ -426,8 +459,14 @@ function collectForm() {
   const maxTurns = Math.max(20, Math.min(98, parseInt(document.getElementById("max-turns").value, 10) || 85))
   const keepRecentTurns = Math.max(4, Math.min(maxTurns - 5, parseInt(document.getElementById("keep-recent").value, 10) || 30))
   const handoffKeepTurns = Math.max(4, Math.min(maxTurns - 5, parseInt(document.getElementById("handoff-keep").value, 10) || 12))
-  const callRotateMinutes = Math.max(3, Math.min(60, parseInt(document.getElementById("call-rotate-minutes").value, 10) || DEFAULTS.callRotateMinutes))
-  const callRotateTurns = Math.max(5, Math.min(60, parseInt(document.getElementById("call-rotate-turns").value, 10) || DEFAULTS.callRotateTurns))
+  const parsedCallMinutes = parseInt(document.getElementById("call-rotate-minutes").value, 10)
+  const callRotateMinutes = Number.isFinite(parsedCallMinutes)
+    ? (parsedCallMinutes <= 0 ? 0 : Math.max(15, Math.min(360, parsedCallMinutes)))
+    : DEFAULTS.callRotateMinutes
+  const parsedCallTurns = parseInt(document.getElementById("call-rotate-turns").value, 10)
+  const callRotateTurns = Number.isFinite(parsedCallTurns)
+    ? Math.max(15, Math.min(85, parsedCallTurns))
+    : DEFAULTS.callRotateTurns
   const providers = parseList(document.getElementById("providers-input").value)
   const rawHosts = parseList(document.getElementById("hosts-input").value)
   const hostPatterns = []
@@ -448,6 +487,7 @@ function collectForm() {
     callProviders: Array.from(callProviders),
     openMindsTokenBudget: tokenSetting("token-budget", DEFAULTS.openMindsTokenBudget),
     openMindsFoldStep: tokenSetting("token-step", DEFAULTS.openMindsFoldStep),
+    callPolicyVersion: DEFAULTS.callPolicyVersion,
     callRotateMinutes,
     callRotateTurns,
     callFoldEnabled: document.getElementById("call-fold-toggle").checked,
@@ -623,12 +663,14 @@ async function init() {
       const list = await magpie.read("providers:list")
       if (Array.isArray(list)) knownProviders = list
     } catch {}
+    let migratedLegacy = false
     try {
       const saved = await magpie.options.get()
-      fillForm(saved)
+      migratedLegacy = fillForm(saved)
     } catch {
       fillForm(DEFAULTS)
     }
+    lastSavedSerialized = migratedLegacy ? "" : JSON.stringify(collectForm())
     if (typeof magpie.onVisibility === "function") {
       magpie.onVisibility((visible) => {
         if (!visible && JSON.stringify(collectForm()) !== lastSavedSerialized) {
@@ -638,8 +680,8 @@ async function init() {
     }
   } else {
     fillForm(DEFAULTS)
+    lastSavedSerialized = JSON.stringify(collectForm())
   }
-  lastSavedSerialized = JSON.stringify(collectForm())
 
   document.getElementById("enabled-toggle").addEventListener("change", () => {
     syncModeUI()

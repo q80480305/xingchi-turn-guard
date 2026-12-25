@@ -12,12 +12,13 @@ const DEFAULT_OPTIONS = {
   openMindsTokenBudget: 260000,
   openMindsFoldStep: 50000,
   callGuardEnabled: true,
-  callRotateMinutes: 15,
-  callRotateTurns: 20,
+  callPolicyVersion: 2,
+  callRotateMinutes: 0,
+  callRotateTurns: 60,
   callFoldEnabled: true,
   callFoldMaxTurns: 80,
-  callFoldKeepTurns: 30,
-  callFoldTokenBudget: 200000,
+  callFoldKeepTurns: 20,
+  callFoldTokenBudget: 240000,
   tokenProviders: ["openminds"],
   callProviders: ["pirten"],
   providers: ["xingchiapi"],
@@ -79,6 +80,89 @@ function estimateTokens(value) {
     }
   }
   return tokens
+}
+
+function estimateCallContextTokens(value, parentKey) {
+  if (parentKey === "client_metadata") return 0
+  if (typeof value === "string") {
+    if (parentKey === "encrypted_content") {
+      return Math.min(512, Math.ceil(value.length / 32))
+    }
+    if (value.startsWith("data:image/")) return 1600
+    if (value.startsWith("data:application/")) return 512
+    const len = value.length
+    if (len === 0) return 0
+    const step = Math.max(1, Math.ceil(len / 128))
+    let nonAscii = 0
+    for (let pos = 0; pos < len; pos += step) {
+      if (value.charCodeAt(pos) > 127) nonAscii++
+    }
+    const estNonAscii = Math.min(len, nonAscii * step)
+    const estAscii = len - estNonAscii
+    return Math.ceil(estAscii / 4 + estNonAscii)
+  }
+  if (!value || typeof value !== "object") return 1
+  let tokens = 1
+  if (Array.isArray(value)) {
+    for (let idx = 0; idx < value.length; idx++) {
+      tokens += estimateCallContextTokens(value[idx], "")
+    }
+  } else {
+    const keys = Object.keys(value)
+    for (let idx = 0; idx < keys.length; idx++) {
+      const key = keys[idx]
+      if (key === "client_metadata") continue
+      tokens += 1 + Math.ceil(key.length / 4) + estimateCallContextTokens(value[key], key)
+    }
+  }
+  return tokens
+}
+
+function callTokenBudgetCut(body, turns, protectedItems, baseCutTurns, opts) {
+  const { input, ...settings } = body
+  const budget = opts.callFoldTokenBudget
+  const stepTokens = 60000
+  const minKeptTurns = Math.min(turns.length, 15)
+  const maxAllowedCut = Math.max(0, turns.length - minKeptTurns)
+  const startCut = Math.max(0, Math.min(baseCutTurns, maxAllowedCut))
+
+  let remaining = estimateCallContextTokens(settings, "")
+  const firstModel = turns[0].modelStart
+  for (let index = 0; index < firstModel; index++) {
+    remaining += estimateCallContextTokens(input[index], "")
+  }
+  for (const index of protectedItems) {
+    remaining += estimateCallContextTokens(input[index], "")
+  }
+  let start = startCut > 0 ? turns[startCut - 1].afterToolsEnd + 1 : firstModel
+  const estDigestTokens = Math.ceil(opts.maxDigestChars / 4)
+  if (startCut > 0) remaining += estDigestTokens
+  const costs = []
+  for (let turnIdx = startCut; turnIdx < turns.length; turnIdx++) {
+    const turn = turns[turnIdx]
+    let cost = 0
+    for (; start <= turn.afterToolsEnd; start++) {
+      if (!protectedItems.has(start)) cost += estimateCallContextTokens(input[start], "")
+    }
+    remaining += cost
+    costs.push(cost)
+  }
+  for (; start < input.length; start++) {
+    if (!protectedItems.has(start)) remaining += estimateCallContextTokens(input[start], "")
+  }
+  if (remaining <= budget) return startCut
+
+  let extraCut = 0
+  const maxExtraCut = maxAllowedCut - startCut
+  const initial = remaining
+  if (startCut === 0) remaining += estDigestTokens
+  while (remaining > budget && extraCut < maxExtraCut) {
+    const target = remaining - stepTokens
+    while (remaining > target && extraCut < maxExtraCut) {
+      remaining -= costs[extraCut++]
+    }
+  }
+  return remaining < initial ? startCut + extraCut : startCut
 }
 
 function tokenBudgetCut(body, turns, protectedItems, opts) {
@@ -147,12 +231,32 @@ function resolveOptions(raw) {
   const hostPatterns = Array.isArray(src.hostPatterns)
     ? src.hostPatterns.map(normalizeHostPattern).filter(Boolean)
     : DEFAULT_OPTIONS.hostPatterns
+  const callPolicyVersion = clampInt(src.callPolicyVersion, 1, 1, 99)
+  const isLegacyCallDefaults =
+    !src.callPolicyVersion &&
+    clampInt(src.callRotateMinutes, -1, -1, 1000) === 15 &&
+    clampInt(src.callRotateTurns, -1, -1, 1000) === 20
+  const rawCallRotateMinutes = isLegacyCallDefaults
+    ? DEFAULT_OPTIONS.callRotateMinutes
+    : src.callRotateMinutes
+  const parsedCallRotateMinutes = clampInt(rawCallRotateMinutes, DEFAULT_OPTIONS.callRotateMinutes, 0, 360)
+  const callRotateMinutes = parsedCallRotateMinutes === 0 ? 0 : Math.max(15, parsedCallRotateMinutes)
+  const callRotateTurns = clampInt(
+    isLegacyCallDefaults ? DEFAULT_OPTIONS.callRotateTurns : src.callRotateTurns,
+    DEFAULT_OPTIONS.callRotateTurns,
+    15,
+    85
+  )
   const callFoldMaxTurns = clampInt(src.callFoldMaxTurns, DEFAULT_OPTIONS.callFoldMaxTurns, 20, 200)
+  const isLegacyFoldDefaults =
+    isLegacyCallDefaults &&
+    clampInt(src.callFoldKeepTurns, -1, -1, 1000) === 30 &&
+    clampInt(src.callFoldTokenBudget, -1, -1, 1000000) === 200000
   const callFoldKeepTurns = clampInt(
-    src.callFoldKeepTurns,
+    isLegacyFoldDefaults ? DEFAULT_OPTIONS.callFoldKeepTurns : src.callFoldKeepTurns,
     DEFAULT_OPTIONS.callFoldKeepTurns,
-    4,
-    Math.max(4, callFoldMaxTurns - 10)
+    15,
+    Math.max(15, Math.min(45, callFoldMaxTurns - 10))
   )
   return {
     enabled,
@@ -170,12 +274,18 @@ function resolveOptions(raw) {
       : DEFAULT_OPTIONS.callProviders,
     openMindsTokenBudget: clampInt(src.openMindsTokenBudget, DEFAULT_OPTIONS.openMindsTokenBudget, 100000, 300000),
     openMindsFoldStep: clampInt(src.openMindsFoldStep, DEFAULT_OPTIONS.openMindsFoldStep, 10000, 80000),
-    callRotateMinutes: clampInt(src.callRotateMinutes, DEFAULT_OPTIONS.callRotateMinutes, 3, 60),
-    callRotateTurns: clampInt(src.callRotateTurns, DEFAULT_OPTIONS.callRotateTurns, 5, 60),
+    callPolicyVersion: isLegacyCallDefaults ? DEFAULT_OPTIONS.callPolicyVersion : callPolicyVersion,
+    callRotateMinutes,
+    callRotateTurns,
     callFoldEnabled: src.callFoldEnabled !== false,
     callFoldMaxTurns,
     callFoldKeepTurns,
-    callFoldTokenBudget: clampInt(src.callFoldTokenBudget, DEFAULT_OPTIONS.callFoldTokenBudget, 80000, 300000),
+    callFoldTokenBudget: clampInt(
+      isLegacyFoldDefaults ? DEFAULT_OPTIONS.callFoldTokenBudget : src.callFoldTokenBudget,
+      DEFAULT_OPTIONS.callFoldTokenBudget,
+      100000,
+      320000
+    ),
     providers,
     hostPatterns,
     rotateCacheKey: src.rotateCacheKey !== false,
@@ -203,7 +313,7 @@ function hashStringBase36(text) {
 }
 
 function stripCallGuardSuffix(cacheKey) {
-  return cacheKey.replace(/-cg\d+-[0-9a-z]+(?:-f\d+)?$/i, "")
+  return cacheKey.replace(/-cg2?-\d+(?:-[0-9a-z]+)?(?:-f\d+)?$/i, "")
 }
 
 function deriveResponsesCacheBase(body, firstModelIdx) {
@@ -265,6 +375,15 @@ function buildRotatedSessionUuid(seedKey, bucketLabel, bucketStartMs) {
     ((h3 >>> 16) & 0xffff).toString(16).padStart(4, "0") +
     (h4 >>> 0).toString(16).padStart(8, "0")
   return `${part1}-${part2}-${part3}-${part4}-${part5}`
+}
+
+function extractUuidV7TimestampMs(rawId) {
+  if (typeof rawId !== "string") return null
+  const match = /^([0-9a-f]{8})-([0-9a-f]{4})-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.exec(rawId.trim())
+  if (!match) return null
+  const ms = parseInt(match[1] + match[2], 16)
+  if (!Number.isFinite(ms) || ms < 1577836800000 || ms > 4102444800000) return null
+  return ms
 }
 
 function parseJsonObjectSafe(raw) {
@@ -371,13 +490,35 @@ function rewriteCallClientMetadata(body, rotatedUuid, rotatedCtxWinUuid, bucketL
   return meta
 }
 
-function buildCallGuardBucket(totalTurns, cutTurns, opts, nowMs) {
-  const windowMs = opts.callRotateMinutes * 60 * 1000
-  const timeBucket = Math.floor(nowMs / windowMs)
-  const bucketStartMs = timeBucket * windowMs
+const FALLBACK_UUID_EPOCH_MS = 1767225600000
+
+function buildCallGuardBucket(totalTurns, opts, nowMs, seedKey) {
   const turnBucket = Math.floor(totalTurns / opts.callRotateTurns)
-  const foldTag = cutTurns > 0 ? `-f${cutTurns}` : ""
-  const bucketLabel = `cg${turnBucket}-${timeBucket.toString(36)}${foldTag}`
+  const turnsInBucket = totalTurns % opts.callRotateTurns
+  const primarySeed = String(seedKey || "").split("|")[0]
+  const uuidV7Ms = extractUuidV7TimestampMs(primarySeed)
+
+  if (opts.callRotateMinutes <= 0) {
+    const baseMs = uuidV7Ms !== null
+      ? uuidV7Ms
+      : FALLBACK_UUID_EPOCH_MS + (hash32Avalanche(String(seedKey || ""), 0x517cc1b7) % 31536000) * 1000
+    const bucketStartMs = baseMs + turnBucket * 1000
+    return {
+      turnBucket,
+      timeBucket: 0,
+      bucketStartMs,
+      bucketLabel: `cg2-${turnBucket}`,
+    }
+  }
+
+  const windowMs = opts.callRotateMinutes * 60 * 1000
+  const anchorMs = uuidV7Ms !== null
+    ? uuidV7Ms
+    : FALLBACK_UUID_EPOCH_MS + (hash32Avalanche(String(seedKey || ""), 0x517cc1b7) % windowMs)
+  const rawTimeBucket = Math.floor(Math.max(0, nowMs - anchorMs) / windowMs)
+  const timeBucket = turnsInBucket >= 15 ? rawTimeBucket : 0
+  const bucketStartMs = anchorMs + timeBucket * windowMs
+  const bucketLabel = timeBucket > 0 ? `cg2-${turnBucket}-t${timeBucket.toString(36)}` : `cg2-${turnBucket}`
   return {
     turnBucket,
     timeBucket,
@@ -388,13 +529,15 @@ function buildCallGuardBucket(totalTurns, cutTurns, opts, nowMs) {
 
 function computeAlignedCallTurnCut(totalTurns, opts) {
   const stride = opts.callRotateTurns
-  const targetStep = Math.max(10, opts.callFoldMaxTurns - opts.callFoldKeepTurns)
-  const foldStep = Math.max(stride, Math.floor(targetStep / stride) * stride)
-  const minTrigger = Math.max(opts.callFoldMaxTurns, foldStep + Math.min(opts.callFoldKeepTurns, 20))
-  const triggerTurn = Math.ceil(minTrigger / stride) * stride
-  if (totalTurns < triggerTurn) return 0
-  const foldEpoch = Math.floor((totalTurns - triggerTurn) / foldStep) + 1
-  return Math.min(totalTurns - 1, foldEpoch * foldStep)
+  const turnBucket = Math.floor(totalTurns / stride)
+  if (turnBucket <= 0) return 0
+  const bucketEndTurn = (turnBucket + 1) * stride - 1
+  if (bucketEndTurn <= opts.callFoldMaxTurns) return 0
+  const bucketStartTurn = turnBucket * stride
+  const maxKeepForCap = Math.max(15, Math.min(opts.callFoldMaxTurns, 96 - stride))
+  const keepAtBoundary = Math.max(15, Math.min(opts.callFoldKeepTurns, maxKeepForCap))
+  const cut = bucketStartTurn - keepAtBoundary
+  return cut > 0 ? Math.min(Math.max(0, totalTurns - 15), cut) : 0
 }
 
 function matchesProvider(ctx, opts) {
@@ -474,6 +617,73 @@ function extractPartsText(content, maxLen) {
   if (images > 0) chunks.push(`[附带 ${images} 张图片]`)
   const joined = chunks.join("\n").trim()
   return maxLen ? cleanInlineText(joined, maxLen) : joined
+}
+
+function stripInjectedUserWrappers(text) {
+  if (typeof text !== "string" || !text) return ""
+  let out = text
+  const wrapperPatterns = [
+    /<environment_context>[\s\S]*?<\/environment_context>/gi,
+    /<system-reminder>[\s\S]*?<\/system-reminder>/gi,
+    /<codex_apps_client_time_context>[\s\S]*?<\/codex_apps_client_time_context>/gi,
+    /<permissions instructions>[\s\S]*?<\/permissions instructions>/gi,
+    /<skills_instructions>[\s\S]*?<\/skills_instructions>/gi,
+    /<collaboration_mode>[\s\S]*?<\/collaboration_mode>/gi,
+    /<INSTRUCTIONS>[\s\S]*?<\/INSTRUCTIONS>/gi,
+    /<subagent_notification>[\s\S]*?<\/subagent_notification>/gi,
+    /<turn_aborted>[\s\S]*?<\/turn_aborted>/gi,
+    /<turn-guard-(?:checkpoint|session-handoff)[^>]*>[\s\S]*?<\/turn-guard-(?:checkpoint|session-handoff)>/gi,
+  ]
+  for (let idx = 0; idx < wrapperPatterns.length; idx++) {
+    out = out.replace(wrapperPatterns[idx], "")
+  }
+  out = out.replace(/^#\s*AGENTS\.md instructions for [^\n]*\n?/gim, "")
+  return out.trim()
+}
+
+function isGenuineUserMessage(item) {
+  if (!item || typeof item !== "object") return false
+  if (item.role !== "user") return false
+  if (item.type !== undefined && item.type !== "message") return false
+  if (typeof item.content === "string") {
+    return stripInjectedUserWrappers(item.content).length > 0
+  }
+  if (!Array.isArray(item.content)) return false
+  for (let idx = 0; idx < item.content.length; idx++) {
+    const part = item.content[idx]
+    if (!part || typeof part !== "object") continue
+    if (typeof part.text === "string" && !part.thought) {
+      if (stripInjectedUserWrappers(part.text).length > 0) return true
+    }
+  }
+  return false
+}
+
+function messageHasImagePart(item) {
+  if (!item || typeof item !== "object" || !Array.isArray(item.content)) return false
+  for (let idx = 0; idx < item.content.length; idx++) {
+    const part = item.content[idx]
+    if (part && typeof part === "object" && (part.type === "input_image" || part.type === "image" || part.type === "image_url")) {
+      return true
+    }
+  }
+  return false
+}
+
+function selectProtectedFoldedUsers(items, startIdx, endIdx, maxCount) {
+  const allGenuine = []
+  const compactGenuine = []
+  for (let idx = startIdx; idx < endIdx; idx++) {
+    const item = items[idx]
+    if (!isGenuineUserMessage(item)) continue
+    allGenuine.push(idx)
+    if (!messageHasImagePart(item) && estimateCallContextTokens(item, "") <= 4000) {
+      compactGenuine.push(idx)
+    }
+  }
+  if (compactGenuine.length >= maxCount) return compactGenuine.slice(-maxCount)
+  if (compactGenuine.length > 0) return compactGenuine
+  return allGenuine.slice(-maxCount)
 }
 
 function extractPatchPaths(patchText, touchedMap) {
@@ -793,28 +1003,51 @@ function guardCallResponsesBody(body, opts, ctx) {
   const input = Array.isArray(body.input) ? body.input : []
   const { firstModelIdx, turns } = segmentResponsesInput(input)
   const totalTurns = turns.length
-  const protectedItems = new Set()
+  let protectedItems = new Set()
   let cutTurns = 0
   if (opts.callFoldEnabled && firstModelIdx >= 0 && totalTurns >= 2) {
+    const baseProtected = new Set()
     let latestUser = -1
     for (let index = firstModelIdx; index < input.length; index++) {
       const role = input[index] && input[index].role
-      if (role === "system" || role === "developer") protectedItems.add(index)
+      if (role === "system" || role === "developer") baseProtected.add(index)
       if (role === "user") latestUser = index
     }
-    if (latestUser >= 0) protectedItems.add(latestUser)
+    if (latestUser >= 0) baseProtected.add(latestUser)
     const turnCut = computeAlignedCallTurnCut(totalTurns, opts)
-    const tokenCut = tokenBudgetCut(body, turns, protectedItems, {
-      ...opts,
-      openMindsTokenBudget: opts.callFoldTokenBudget,
-      openMindsFoldStep: 50000,
-    })
-    cutTurns = Math.max(turnCut, tokenCut)
+    cutTurns = callTokenBudgetCut(body, turns, baseProtected, turnCut, opts)
+    if (cutTurns > 0) {
+      const rawCutIdx = turns[cutTurns - 1].afterToolsEnd + 1
+      protectedItems = new Set()
+      let lastFoldedUser = -1
+      for (let index = firstModelIdx; index < rawCutIdx; index++) {
+        const role = input[index] && input[index].role
+        if (role === "system" || role === "developer") protectedItems.add(index)
+        if (role === "user") lastFoldedUser = index
+      }
+      const keptUsers = selectProtectedFoldedUsers(input, firstModelIdx, rawCutIdx, 2)
+      for (let idx = 0; idx < keptUsers.length; idx++) {
+        protectedItems.add(keptUsers[idx])
+      }
+      if (
+        latestUser >= firstModelIdx &&
+        latestUser < rawCutIdx &&
+        !protectedItems.has(latestUser) &&
+        isGenuineUserMessage(input[latestUser]) &&
+        !messageHasImagePart(input[latestUser]) &&
+        estimateCallContextTokens(input[latestUser], "") <= 16000
+      ) {
+        protectedItems.add(latestUser)
+      }
+      if (keptUsers.length === 0 && lastFoldedUser >= 0 && latestUser < rawCutIdx) {
+        protectedItems.add(lastFoldedUser)
+      }
+    }
   }
 
-  const { bucketLabel, bucketStartMs } = buildCallGuardBucket(totalTurns, cutTurns, opts, Date.now())
   const fallbackKey = deriveResponsesCacheBase(body, firstModelIdx)
   const seedKey = buildCallSeedKey(body.prompt_cache_key, body.client_metadata, fallbackKey)
+  const { bucketLabel, bucketStartMs } = buildCallGuardBucket(totalTurns, opts, Date.now(), seedKey)
   const rotatedUuid = buildRotatedSessionUuid(seedKey, bucketLabel, bucketStartMs)
   const rotatedCtxWinUuid = buildRotatedSessionUuid(`${seedKey}|ctx`, bucketLabel, bucketStartMs)
 
@@ -867,7 +1100,7 @@ function segmentChatMessages(msgs) {
   return { firstModelIdx, turns }
 }
 
-function buildFoldedChatBody(body, msgs, firstModelIdx, turns, cutTurns, epoch, opts) {
+function buildFoldedChatBody(body, msgs, firstModelIdx, turns, cutTurns, epoch, opts, preserveUsers) {
   const rawCutIdx = turns[cutTurns - 1].afterToolsEnd + 1
   const foldedCallIds = new Set()
   for (let index = firstModelIdx; index < rawCutIdx; index++) {
@@ -880,8 +1113,38 @@ function buildFoldedChatBody(body, msgs, firstModelIdx, turns, cutTurns, epoch, 
     }
   }
 
-  const foldedMsgs = msgs.slice(firstModelIdx, rawCutIdx)
+  let foldedMsgs
   const keptTail = []
+  if (preserveUsers) {
+    const protectedIdx = new Set()
+    let latestUser = -1
+    for (let index = firstModelIdx; index < msgs.length; index++) {
+      if (msgs[index] && msgs[index].role === "user") latestUser = index
+    }
+    const keptUsers = selectProtectedFoldedUsers(msgs, firstModelIdx, rawCutIdx, 2)
+    for (let idx = 0; idx < keptUsers.length; idx++) protectedIdx.add(keptUsers[idx])
+    if (
+      latestUser >= firstModelIdx &&
+      latestUser < rawCutIdx &&
+      !protectedIdx.has(latestUser) &&
+      isGenuineUserMessage(msgs[latestUser]) &&
+      !messageHasImagePart(msgs[latestUser]) &&
+      estimateCallContextTokens(msgs[latestUser], "") <= 16000
+    ) {
+      protectedIdx.add(latestUser)
+    }
+    foldedMsgs = []
+    for (let index = firstModelIdx; index < rawCutIdx; index++) {
+      const message = msgs[index]
+      if (protectedIdx.has(index) || (message && (message.role === "system" || message.role === "developer"))) {
+        keptTail.push(message)
+      } else {
+        foldedMsgs.push(message)
+      }
+    }
+  } else {
+    foldedMsgs = msgs.slice(firstModelIdx, rawCutIdx)
+  }
   for (let index = rawCutIdx; index < msgs.length; index++) {
     const message = msgs[index]
     if (message && message.role === "tool" && typeof message.tool_call_id === "string" && foldedCallIds.has(message.tool_call_id)) {
@@ -944,7 +1207,7 @@ function compactChatBody(body, opts, ctx) {
   const epoch = Math.ceil((totalTurns - opts.maxTurns) / stride)
   const cutTurns = Math.max(1, Math.min(totalTurns - 1, epoch * stride))
   const keptTurns = totalTurns - cutTurns
-  const nextBody = buildFoldedChatBody(body, msgs, firstModelIdx, turns, cutTurns, epoch, opts)
+  const nextBody = buildFoldedChatBody(body, msgs, firstModelIdx, turns, cutTurns, epoch, opts, false)
   if (opts.logCompactions && typeof console !== "undefined" && typeof console.log === "function") {
     const prov = ctx && ctx.provider && ctx.provider.id ? ctx.provider.id : "upstream"
     console.log(`[xingchi-turn-guard] chat ${ opts.mode }: ${ prov } ${ totalTurns } -> ${ keptTurns } turns (epoch ${ epoch })`)
@@ -965,13 +1228,13 @@ function guardCallChatBody(body, opts, ctx) {
   )
   if (cutTurns === 0 && !hasCacheKey && !hasClientMetadata) return undefined
 
-  const { bucketLabel, bucketStartMs } = buildCallGuardBucket(totalTurns, cutTurns, opts, Date.now())
   const seedKey = buildCallSeedKey(body.prompt_cache_key, body.client_metadata, String(body.model || "chat"))
+  const { bucketLabel, bucketStartMs } = buildCallGuardBucket(totalTurns, opts, Date.now(), seedKey)
   const rotatedUuid = buildRotatedSessionUuid(seedKey, bucketLabel, bucketStartMs)
   const rotatedCtxWinUuid = buildRotatedSessionUuid(`${seedKey}|ctx`, bucketLabel, bucketStartMs)
 
   const nextBody = cutTurns > 0
-    ? buildFoldedChatBody(body, msgs, firstModelIdx, turns, cutTurns, `call-${cutTurns}`, opts)
+    ? buildFoldedChatBody(body, msgs, firstModelIdx, turns, cutTurns, `call-${cutTurns}`, opts, true)
     : { ...body }
   if (hasCacheKey) {
     nextBody.prompt_cache_key = rotatedUuid
