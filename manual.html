@@ -282,7 +282,7 @@
         <div class="badges">
           <span class="badge">Magpie 原生网关插件</span>
           <span class="badge badge-ok">零侵入 · 不断任务</span>
-          <span class="badge">v1.2.0 · MIT License</span>
+          <span class="badge">v1.3.0 · MIT License</span>
         </div>
         <h1>百轮守护（<code>xingchi-turn-guard</code>）使用与分发说明</h1>
         <p class="lead">
@@ -387,10 +387,11 @@ magpie plugin add ./xingchi-turn-guard</code></pre>
 
         <h3>图形界面管理（推荐日常使用）</h3>
         <ul>
-          <li>打开 Magpie 左侧的<strong>「百轮守护」</strong>。设置自动保存，两套策略共用总开关、缓存键和日志设置。</li>
-          <li>在任一策略下点选供应商。在另一套策略下点击同一供应商会自动移组，再点已选标签可取消选择。暂停策略会保留选择。</li>
+          <li>打开 Magpie 左侧的<strong>「百轮守护」</strong>。设置自动保存，三套策略共用总开关和日志设置。</li>
+          <li>在任一策略下点选供应商。在其他策略下点击同一供应商会自动移组，再点已选标签可取消选择。暂停策略会保留选择。</li>
           <li><strong>按 token 压缩</strong> 适合 OpenMinds 等限制上下文大小的供应商，仅处理 Responses 请求，其他协议原样通过。</li>
           <li><strong>按轮数压缩</strong> 适合星驰等限制模型回复轮数的供应商。可以调整触发轮数、处理模式和保留轮数。</li>
+          <li><strong>按调用轮换</strong> 适合 Pirten 等按单会话累计调用次数设限的供应商（重试与子代理均计入上限）。按时间窗与轮数步长确定性轮换 <code>prompt_cache_key</code> 重置计数，并默认在长会话自动折叠历史防止触发原生压缩报错。</li>
           <li><strong>原生插件开关：</strong>打开 Magpie <strong>设置 › 插件 › 已安装</strong>，找到 <code>xingchi-turn-guard</code>，可直接拨动开关随时启用/停用，或点击移除按钮卸载。</li>
         </ul>
       </section>
@@ -455,7 +456,32 @@ magpie plugin add ./xingchi-turn-guard</code></pre>
             <tr>
               <td><code>tokenProviders</code></td>
               <td><code>["openminds"]</code></td>
-              <td>匹配生效范围后，这些 ID 按 token 压缩，其余按轮数压缩。设为 <code>[]</code> 表示全部按轮数。</td>
+              <td>匹配生效范围后，这些 ID 按 token 压缩。</td>
+            </tr>
+            <tr>
+              <td><code>callGuardEnabled</code></td>
+              <td><code>true</code></td>
+              <td>单独暂停或启用「按调用轮换」策略组，保留已选择的供应商。</td>
+            </tr>
+            <tr>
+              <td><code>callProviders</code></td>
+              <td><code>["pirten"]</code></td>
+              <td>匹配生效范围且不在 <code>tokenProviders</code> 时，这些 ID 使用「按调用轮换」策略，其余按轮数压缩。</td>
+            </tr>
+            <tr>
+              <td><code>callRotateMinutes</code></td>
+              <td><code>15</code></td>
+              <td>按调用轮换的定时周期（3–60 分钟），即使重试未推进轮数也会按周期切换会话键。</td>
+            </tr>
+            <tr>
+              <td><code>callRotateTurns</code></td>
+              <td><code>20</code></td>
+              <td>按调用轮换的轮数步长（5–60 轮），防止高频突发调用在单个窗口内触达上限。</td>
+            </tr>
+            <tr>
+              <td><code>callFoldEnabled</code></td>
+              <td><code>true</code></td>
+              <td>按调用轮换策略下的长会话安全折叠开关，默认超过 80 轮或预计超 20 万 token 时生成锚点摘要。</td>
             </tr>
             <tr>
               <td><code>openMindsTokenBudget</code></td>
@@ -518,10 +544,10 @@ magpie plugin add ./xingchi-turn-guard</code></pre>
         </p>
         <div class="code-wrap">
           <button class="copy-btn" data-copy="./ctl.sh pack">复制</button>
-          <pre><code># 在插件目录下执行，默认在上级目录生成 xingchi-turn-guard-v1.2.0.zip
+          <pre><code># 在插件目录下执行，默认在上级目录生成 xingchi-turn-guard-v1.3.0.zip
 ./ctl.sh pack</code></pre>
         </div>
-        <p>解压 <code>xingchi-turn-guard-v1.2.0.zip</code> 后，在解压出的文件夹所在目录执行 <code>magpie plugin add ./xingchi-turn-guard</code>。双击包内的 <code>manual.html</code> 即可离线阅读。以后更新时，请下载新包并替换原目录中的插件文件。</p>
+        <p>解压 <code>xingchi-turn-guard-v1.3.0.zip</code> 后，在解压出的文件夹所在目录执行 <code>magpie plugin add ./xingchi-turn-guard</code>。双击包内的 <code>manual.html</code> 即可离线阅读。以后更新时，请下载新包并替换原目录中的插件文件。</p>
 
         <h3>二、能否上传到 GitHub 仓库？</h3>
         <div class="callout callout-ok">

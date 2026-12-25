@@ -11,7 +11,15 @@ const DEFAULT_OPTIONS = {
   handoffKeepTurns: 12,
   openMindsTokenBudget: 260000,
   openMindsFoldStep: 50000,
+  callGuardEnabled: true,
+  callRotateMinutes: 15,
+  callRotateTurns: 20,
+  callFoldEnabled: true,
+  callFoldMaxTurns: 80,
+  callFoldKeepTurns: 30,
+  callFoldTokenBudget: 200000,
   tokenProviders: ["openminds"],
+  callProviders: ["pirten"],
   providers: ["xingchiapi"],
   hostPatterns: ["xingchiapi.com"],
   rotateCacheKey: true,
@@ -139,6 +147,13 @@ function resolveOptions(raw) {
   const hostPatterns = Array.isArray(src.hostPatterns)
     ? src.hostPatterns.map(normalizeHostPattern).filter(Boolean)
     : DEFAULT_OPTIONS.hostPatterns
+  const callFoldMaxTurns = clampInt(src.callFoldMaxTurns, DEFAULT_OPTIONS.callFoldMaxTurns, 20, 200)
+  const callFoldKeepTurns = clampInt(
+    src.callFoldKeepTurns,
+    DEFAULT_OPTIONS.callFoldKeepTurns,
+    4,
+    Math.max(4, callFoldMaxTurns - 10)
+  )
   return {
     enabled,
     mode,
@@ -146,17 +161,112 @@ function resolveOptions(raw) {
     keepRecentTurns,
     turnGuardEnabled: src.turnGuardEnabled !== false,
     openMindsEnabled: src.openMindsEnabled !== false,
+    callGuardEnabled: src.callGuardEnabled !== false,
     tokenProviders: Array.isArray(src.tokenProviders)
       ? src.tokenProviders.filter(id => typeof id === "string" && id.trim()).map(id => id.trim().toLowerCase())
       : DEFAULT_OPTIONS.tokenProviders,
+    callProviders: Array.isArray(src.callProviders)
+      ? src.callProviders.filter(id => typeof id === "string" && id.trim()).map(id => id.trim().toLowerCase())
+      : DEFAULT_OPTIONS.callProviders,
     openMindsTokenBudget: clampInt(src.openMindsTokenBudget, DEFAULT_OPTIONS.openMindsTokenBudget, 100000, 300000),
     openMindsFoldStep: clampInt(src.openMindsFoldStep, DEFAULT_OPTIONS.openMindsFoldStep, 10000, 80000),
+    callRotateMinutes: clampInt(src.callRotateMinutes, DEFAULT_OPTIONS.callRotateMinutes, 3, 60),
+    callRotateTurns: clampInt(src.callRotateTurns, DEFAULT_OPTIONS.callRotateTurns, 5, 60),
+    callFoldEnabled: src.callFoldEnabled !== false,
+    callFoldMaxTurns,
+    callFoldKeepTurns,
+    callFoldTokenBudget: clampInt(src.callFoldTokenBudget, DEFAULT_OPTIONS.callFoldTokenBudget, 80000, 300000),
     providers,
     hostPatterns,
     rotateCacheKey: src.rotateCacheKey !== false,
     maxDigestChars: clampInt(src.maxDigestChars, DEFAULT_OPTIONS.maxDigestChars, 2000, 60000),
     logCompactions: src.logCompactions !== false,
   }
+}
+
+function resolvePolicy(ctx, opts) {
+  const providerId = ctx && ctx.provider && typeof ctx.provider.id === "string"
+    ? ctx.provider.id.trim().toLowerCase()
+    : ""
+  if (providerId && opts.tokenProviders.includes(providerId)) return "token"
+  if (providerId && opts.callProviders.includes(providerId)) return "call"
+  return "turn"
+}
+
+function hashStringBase36(text) {
+  let hash = 2166136261
+  for (let index = 0; index < text.length; index++) {
+    hash ^= text.charCodeAt(index)
+    hash = Math.imul(hash, 16777619)
+  }
+  return (hash >>> 0).toString(36)
+}
+
+function stripCallGuardSuffix(cacheKey) {
+  return cacheKey.replace(/-cg\d+-[0-9a-z]+(?:-f\d+)?$/i, "")
+}
+
+function deriveResponsesCacheBase(body, firstModelIdx) {
+  const parts = []
+  if (typeof body.instructions === "string" && body.instructions) {
+    parts.push(body.instructions.slice(0, 1000))
+  }
+  if (typeof body.input === "string" && body.input) {
+    parts.push(cleanInlineText(body.input, 600))
+  } else if (Array.isArray(body.input)) {
+    const limit = firstModelIdx >= 0 ? firstModelIdx : body.input.length
+    let firstUser = ""
+    let firstOther = ""
+    for (let index = 0; index < limit; index++) {
+      const item = body.input[index]
+      if (!item || typeof item !== "object") continue
+      const text = extractPartsText(item.content, 600)
+      if (!text) continue
+      if (item.role === "user") {
+        firstUser = `user:${text}`
+        break
+      }
+      if (!firstOther) firstOther = `${item.role || item.type || ""}:${text}`
+    }
+    if (firstUser) parts.push(firstUser)
+    else if (firstOther) parts.push(firstOther)
+  }
+  const seed = parts.join("\n") || String(body.model || "responses")
+  return `tg-${hashStringBase36(seed)}`
+}
+
+function formatCacheKeyWithSuffix(baseKey, suffix) {
+  const cleaned = stripCallGuardSuffix(String(baseKey || "").trim())
+  const combined = `${cleaned}${suffix}`
+  if (combined.length <= 64) return combined
+  const hashTag = hashStringBase36(cleaned).slice(0, 7)
+  const prefixLimit = Math.max(8, 64 - suffix.length - hashTag.length - 1)
+  return `${cleaned.slice(0, prefixLimit)}-${hashTag}${suffix}`.slice(0, 64)
+}
+
+function buildCallGuardSuffix(totalTurns, cutTurns, opts, nowMs) {
+  const windowMs = opts.callRotateMinutes * 60 * 1000
+  const timeBucket = Math.floor(nowMs / windowMs)
+  const turnBucket = Math.floor(totalTurns / opts.callRotateTurns)
+  const foldTag = cutTurns > 0 ? `-f${cutTurns}` : ""
+  const bucketLabel = `cg${turnBucket}-${timeBucket.toString(36)}${foldTag}`
+  return {
+    turnBucket,
+    timeBucket,
+    bucketLabel,
+    suffix: `-${bucketLabel}`,
+  }
+}
+
+function computeAlignedCallTurnCut(totalTurns, opts) {
+  const stride = opts.callRotateTurns
+  const targetStep = Math.max(10, opts.callFoldMaxTurns - opts.callFoldKeepTurns)
+  const foldStep = Math.max(stride, Math.floor(targetStep / stride) * stride)
+  const minTrigger = Math.max(opts.callFoldMaxTurns, foldStep + Math.min(opts.callFoldKeepTurns, 20))
+  const triggerTurn = Math.ceil(minTrigger / stride) * stride
+  if (totalTurns < triggerTurn) return 0
+  const foldEpoch = Math.floor((totalTurns - triggerTurn) / foldStep) + 1
+  return Math.min(totalTurns - 1, foldEpoch * foldStep)
 }
 
 function matchesProvider(ctx, opts) {
@@ -445,32 +555,73 @@ function buildResponsesDigest(foldedItems, meta, opts) {
   return full
 }
 
+function segmentResponsesInput(input) {
+  let firstModelIdx = -1
+  const turns = []
+  let index = 0
+  while (index < input.length) {
+    if (!isResponsesModelItem(input[index])) {
+      index++
+      continue
+    }
+    if (firstModelIdx < 0) firstModelIdx = index
+    const modelStart = index
+    while (index < input.length && isResponsesModelItem(input[index])) index++
+    const modelEnd = index - 1
+    let afterToolsEnd = modelEnd
+    let scan = index
+    while (scan < input.length && !isResponsesModelItem(input[scan])) {
+      if (isResponsesOutputItem(input[scan])) afterToolsEnd = scan
+      scan++
+    }
+    turns.push({ modelStart, modelEnd, afterToolsEnd })
+    index = scan
+  }
+  return { firstModelIdx, turns }
+}
+
+function buildFoldedResponsesBody(body, input, firstModelIdx, turns, protectedItems, cutTurns, digestEpoch, opts) {
+  const totalTurns = turns.length
+  const rawCutIdx = turns[cutTurns - 1].afterToolsEnd + 1
+  const foldedCallIds = new Set()
+  for (let index = firstModelIdx; index < rawCutIdx; index++) {
+    const item = input[index]
+    if (isResponsesCallItem(item) && typeof item.call_id === "string") {
+      foldedCallIds.add(item.call_id)
+    }
+  }
+
+  const foldedItems = []
+  const keptTail = []
+  for (let index = firstModelIdx; index < rawCutIdx; index++) {
+    if (protectedItems.has(index)) keptTail.push(input[index])
+    else foldedItems.push(input[index])
+  }
+  for (let index = rawCutIdx; index < input.length; index++) {
+    const item = input[index]
+    if (isResponsesOutputItem(item) && typeof item.call_id === "string" && foldedCallIds.has(item.call_id)) {
+      foldedItems.push(item)
+      continue
+    }
+    keptTail.push(item)
+  }
+
+  const keptTurns = totalTurns - cutTurns
+  const digestText = buildResponsesDigest(foldedItems, { epoch: digestEpoch, cutTurns, keptTurns, totalTurns }, opts)
+  const digestItem = {
+    type: "message",
+    role: "user",
+    content: [{ type: "input_text", text: digestText }],
+  }
+
+  const prefix = input.slice(0, firstModelIdx)
+  return { ...body, input: prefix.concat([digestItem], keptTail) }
+}
+
 function compactResponsesBody(body, opts, ctx, useTokens) {
   if (!body || !Array.isArray(body.input) || body.input.length === 0) return undefined
   const input = body.input
-
-  // Segment input into initial non-model prefix + contiguous model turns.
-  let firstModelIdx = -1
-  const turns = []
-  let i = 0
-  while (i < input.length) {
-    if (!isResponsesModelItem(input[i])) {
-      i++
-      continue
-    }
-    if (firstModelIdx < 0) firstModelIdx = i
-    const modelStart = i
-    while (i < input.length && isResponsesModelItem(input[i])) i++
-    const modelEnd = i - 1
-    let afterToolsEnd = modelEnd
-    let j = i
-    while (j < input.length && !isResponsesModelItem(input[j])) {
-      if (isResponsesOutputItem(input[j])) afterToolsEnd = j
-      j++
-    }
-    turns.push({ modelStart, modelEnd, afterToolsEnd })
-    i = j
-  }
+  const { firstModelIdx, turns } = segmentResponsesInput(input)
 
   const totalTurns = turns.length
   if (firstModelIdx < 0 || (!useTokens && totalTurns <= opts.maxTurns)) return undefined
@@ -494,42 +645,8 @@ function compactResponsesBody(body, opts, ctx, useTokens) {
     cutTurns = Math.min(totalTurns - 1, segment * stride)
   }
   if (!cutTurns) return undefined
-  const rawCutIdx = turns[cutTurns - 1].afterToolsEnd + 1
-
-  // Ensure no tool output in keptTail references a folded tool call.
-  const foldedCallIds = new Set()
-  for (let k = firstModelIdx; k < rawCutIdx; k++) {
-    const it = input[k]
-    if (isResponsesCallItem(it) && typeof it.call_id === "string") {
-      foldedCallIds.add(it.call_id)
-    }
-  }
-
-  const foldedItems = []
-  const keptTail = []
-  for (let index = firstModelIdx; index < rawCutIdx; index++) {
-    if (protectedItems.has(index)) keptTail.push(input[index])
-    else foldedItems.push(input[index])
-  }
-  for (let k = rawCutIdx; k < input.length; k++) {
-    const it = input[k]
-    if (isResponsesOutputItem(it) && typeof it.call_id === "string" && foldedCallIds.has(it.call_id)) {
-      foldedItems.push(it)
-      continue
-    }
-    keptTail.push(it)
-  }
-
   const keptTurns = totalTurns - cutTurns
-  const digestText = buildResponsesDigest(foldedItems, { epoch: segment, cutTurns, keptTurns, totalTurns }, opts)
-  const digestItem = {
-    type: "message",
-    role: "user",
-    content: [{ type: "input_text", text: digestText }],
-  }
-
-  const prefix = input.slice(0, firstModelIdx)
-  const nextBody = { ...body, input: prefix.concat([digestItem], keptTail) }
+  const nextBody = buildFoldedResponsesBody(body, input, firstModelIdx, turns, protectedItems, cutTurns, segment, opts)
 
   if (opts.rotateCacheKey && typeof nextBody.prompt_cache_key === "string" && nextBody.prompt_cache_key) {
     nextBody.prompt_cache_key = `${nextBody.prompt_cache_key}-ep${segment}`
@@ -544,92 +661,136 @@ function compactResponsesBody(body, opts, ctx, useTokens) {
   return nextBody
 }
 
-function compactChatBody(body, opts, ctx) {
-  if (!body || !Array.isArray(body.messages) || body.messages.length === 0) return undefined
-  const msgs = body.messages
-  let firstModelIdx = -1
-  const turns = []
-  let i = 0
-  while (i < msgs.length) {
-    const m = msgs[i]
-    if (!m || m.role !== "assistant") {
-      i++
-      continue
+function guardCallResponsesBody(body, opts, ctx) {
+  const input = Array.isArray(body.input) ? body.input : []
+  const { firstModelIdx, turns } = segmentResponsesInput(input)
+  const totalTurns = turns.length
+  const protectedItems = new Set()
+  let cutTurns = 0
+  if (opts.callFoldEnabled && firstModelIdx >= 0 && totalTurns >= 2) {
+    let latestUser = -1
+    for (let index = firstModelIdx; index < input.length; index++) {
+      const role = input[index] && input[index].role
+      if (role === "system" || role === "developer") protectedItems.add(index)
+      if (role === "user") latestUser = index
     }
-    if (firstModelIdx < 0) firstModelIdx = i
-    const modelStart = i
-    while (i < msgs.length && msgs[i] && msgs[i].role === "assistant") i++
-    const modelEnd = i - 1
-    let afterToolsEnd = modelEnd
-    let j = i
-    while (j < msgs.length && (!msgs[j] || msgs[j].role !== "assistant")) {
-      if (msgs[j] && (msgs[j].role === "tool" || msgs[j].role === "function")) afterToolsEnd = j
-      j++
-    }
-    turns.push({ modelStart, modelEnd, afterToolsEnd })
-    i = j
+    if (latestUser >= 0) protectedItems.add(latestUser)
+    const turnCut = computeAlignedCallTurnCut(totalTurns, opts)
+    const tokenCut = tokenBudgetCut(body, turns, protectedItems, {
+      ...opts,
+      openMindsTokenBudget: opts.callFoldTokenBudget,
+      openMindsFoldStep: 50000,
+    })
+    cutTurns = Math.max(turnCut, tokenCut)
   }
 
-  const totalTurns = turns.length
-  if (totalTurns <= opts.maxTurns || firstModelIdx < 0) return undefined
+  const { bucketLabel, suffix } = buildCallGuardSuffix(totalTurns, cutTurns, opts, Date.now())
+  const rawCacheKey = typeof body.prompt_cache_key === "string" && body.prompt_cache_key.trim()
+    ? body.prompt_cache_key.trim()
+    : deriveResponsesCacheBase(body, firstModelIdx)
+  const rotatedCacheKey = formatCacheKeyWithSuffix(rawCacheKey, suffix)
 
-  const stride = Math.max(5, opts.maxTurns - opts.keepRecentTurns)
-  const epoch = Math.ceil((totalTurns - opts.maxTurns) / stride)
-  const cutTurns = Math.max(1, Math.min(totalTurns - 1, epoch * stride))
+  let nextBody
+  if (cutTurns > 0) {
+    nextBody = buildFoldedResponsesBody(body, input, firstModelIdx, turns, protectedItems, cutTurns, `call-${cutTurns}`, opts)
+    nextBody.prompt_cache_key = rotatedCacheKey
+  } else {
+    nextBody = { ...body, prompt_cache_key: rotatedCacheKey }
+  }
+
+  if (opts.logCompactions && typeof console !== "undefined" && typeof console.log === "function") {
+    const prov = ctx && ctx.provider && ctx.provider.id ? ctx.provider.id : "upstream"
+    const mdl = body.model || (ctx && ctx.model) || ""
+    if (cutTurns > 0) {
+      const keptTurns = totalTurns - cutTurns
+      console.log(`[xingchi-turn-guard] call-guard: ${ prov } (${ mdl }) ${ totalTurns } -> ${ keptTurns } turns (bucket ${ bucketLabel }, folded 1..${ cutTurns })`)
+    } else {
+      console.log(`[xingchi-turn-guard] call-guard: ${ prov } (${ mdl }) ${ totalTurns } turns (bucket ${ bucketLabel })`)
+    }
+  }
+  return nextBody
+}
+
+function segmentChatMessages(msgs) {
+  let firstModelIdx = -1
+  const turns = []
+  let index = 0
+  while (index < msgs.length) {
+    const message = msgs[index]
+    if (!message || message.role !== "assistant") {
+      index++
+      continue
+    }
+    if (firstModelIdx < 0) firstModelIdx = index
+    const modelStart = index
+    while (index < msgs.length && msgs[index] && msgs[index].role === "assistant") index++
+    const modelEnd = index - 1
+    let afterToolsEnd = modelEnd
+    let scan = index
+    while (scan < msgs.length && (!msgs[scan] || msgs[scan].role !== "assistant")) {
+      if (msgs[scan] && (msgs[scan].role === "tool" || msgs[scan].role === "function")) afterToolsEnd = scan
+      scan++
+    }
+    turns.push({ modelStart, modelEnd, afterToolsEnd })
+    index = scan
+  }
+  return { firstModelIdx, turns }
+}
+
+function buildFoldedChatBody(body, msgs, firstModelIdx, turns, cutTurns, epoch, opts) {
   const rawCutIdx = turns[cutTurns - 1].afterToolsEnd + 1
-
   const foldedCallIds = new Set()
-  for (let k = firstModelIdx; k < rawCutIdx; k++) {
-    const m = msgs[k]
-    if (m && Array.isArray(m.tool_calls)) {
-      for (let c = 0; c < m.tool_calls.length; c++) {
-        if (m.tool_calls[c] && typeof m.tool_calls[c].id === "string") foldedCallIds.add(m.tool_calls[c].id)
+  for (let index = firstModelIdx; index < rawCutIdx; index++) {
+    const message = msgs[index]
+    if (message && Array.isArray(message.tool_calls)) {
+      for (let callIdx = 0; callIdx < message.tool_calls.length; callIdx++) {
+        const toolCall = message.tool_calls[callIdx]
+        if (toolCall && typeof toolCall.id === "string") foldedCallIds.add(toolCall.id)
       }
     }
   }
 
   const foldedMsgs = msgs.slice(firstModelIdx, rawCutIdx)
   const keptTail = []
-  for (let k = rawCutIdx; k < msgs.length; k++) {
-    const m = msgs[k]
-    if (m && m.role === "tool" && typeof m.tool_call_id === "string" && foldedCallIds.has(m.tool_call_id)) {
-      foldedMsgs.push(m)
+  for (let index = rawCutIdx; index < msgs.length; index++) {
+    const message = msgs[index]
+    if (message && message.role === "tool" && typeof message.tool_call_id === "string" && foldedCallIds.has(message.tool_call_id)) {
+      foldedMsgs.push(message)
       continue
     }
-    keptTail.push(m)
+    keptTail.push(message)
   }
 
   const userSteers = []
   const assistantNotes = []
   const toolLogs = []
-  for (let k = 0; k < foldedMsgs.length; k++) {
-    const m = foldedMsgs[k]
-    if (!m) continue
-    if (m.role === "user") {
-      const t = extractPartsText(m.content, 1000)
-      if (t) userSteers.push(t)
-    } else if (m.role === "assistant") {
-      const t = extractPartsText(m.content, 600)
-      if (t) assistantNotes.push(t)
-      if (Array.isArray(m.tool_calls)) {
-        for (let c = 0; c < m.tool_calls.length; c++) {
-          const tc = m.tool_calls[c]
-          if (tc && tc.function) {
-            toolLogs.push(`${tc.function.name || "tool"}(${cleanInlineText(String(tc.function.arguments || ""), 120)})`)
+  for (let index = 0; index < foldedMsgs.length; index++) {
+    const message = foldedMsgs[index]
+    if (!message) continue
+    if (message.role === "user") {
+      const text = extractPartsText(message.content, 1000)
+      if (text) userSteers.push(text)
+    } else if (message.role === "assistant") {
+      const text = extractPartsText(message.content, 600)
+      if (text) assistantNotes.push(text)
+      if (Array.isArray(message.tool_calls)) {
+        for (let callIdx = 0; callIdx < message.tool_calls.length; callIdx++) {
+          const toolCall = message.tool_calls[callIdx]
+          if (toolCall && toolCall.function) {
+            toolLogs.push(`${toolCall.function.name || "tool"}(${cleanInlineText(String(toolCall.function.arguments || ""), 120)})`)
           }
         }
       }
     }
   }
 
-  const keptTurns = totalTurns - cutTurns
   const lines = [
     `<turn-guard-checkpoint epoch="${epoch}" folded_turns="1..${cutTurns}">`,
     `已自动折叠前 ${cutTurns} 轮模型对话摘要（后续近期消息已原样保留），请直接继续当前任务：`,
   ]
-  if (userSteers.length) lines.push(`## 用户历史指令\n` + userSteers.map((u, idx) => `${idx + 1}. ${u}`).join("\n"))
-  if (assistantNotes.length) lines.push(`## 阶段性结论\n` + assistantNotes.slice(-14).map((a) => `- ${a}`).join("\n"))
-  if (toolLogs.length) lines.push(`## 关键工具调用\n` + toolLogs.slice(-20).map((t) => `- ${t}`).join("\n"))
+  if (userSteers.length) lines.push(`## 用户历史指令\n` + userSteers.map((entry, idx) => `${idx + 1}. ${entry}`).join("\n"))
+  if (assistantNotes.length) lines.push(`## 阶段性结论\n` + assistantNotes.slice(-14).map((note) => `- ${note}`).join("\n"))
+  if (toolLogs.length) lines.push(`## 关键工具调用\n` + toolLogs.slice(-20).map((entry) => `- ${entry}`).join("\n"))
   lines.push(`</turn-guard-checkpoint>`)
 
   let digest = lines.join("\n\n")
@@ -638,10 +799,54 @@ function compactChatBody(body, opts, ctx) {
   }
 
   const prefix = msgs.slice(0, firstModelIdx)
-  const nextBody = { ...body, messages: prefix.concat([{ role: "user", content: digest }], keptTail) }
+  return { ...body, messages: prefix.concat([{ role: "user", content: digest }], keptTail) }
+}
+
+function compactChatBody(body, opts, ctx) {
+  if (!body || !Array.isArray(body.messages) || body.messages.length === 0) return undefined
+  const msgs = body.messages
+  const { firstModelIdx, turns } = segmentChatMessages(msgs)
+
+  const totalTurns = turns.length
+  if (totalTurns <= opts.maxTurns || firstModelIdx < 0) return undefined
+
+  const stride = Math.max(5, opts.maxTurns - opts.keepRecentTurns)
+  const epoch = Math.ceil((totalTurns - opts.maxTurns) / stride)
+  const cutTurns = Math.max(1, Math.min(totalTurns - 1, epoch * stride))
+  const keptTurns = totalTurns - cutTurns
+  const nextBody = buildFoldedChatBody(body, msgs, firstModelIdx, turns, cutTurns, epoch, opts)
   if (opts.logCompactions && typeof console !== "undefined" && typeof console.log === "function") {
     const prov = ctx && ctx.provider && ctx.provider.id ? ctx.provider.id : "upstream"
     console.log(`[xingchi-turn-guard] chat ${ opts.mode }: ${ prov } ${ totalTurns } -> ${ keptTurns } turns (epoch ${ epoch })`)
+  }
+  return nextBody
+}
+
+function guardCallChatBody(body, opts, ctx) {
+  const msgs = Array.isArray(body.messages) ? body.messages : []
+  const { firstModelIdx, turns } = segmentChatMessages(msgs)
+  const totalTurns = turns.length
+  const cutTurns = opts.callFoldEnabled && firstModelIdx >= 0 && totalTurns >= 2
+    ? computeAlignedCallTurnCut(totalTurns, opts)
+    : 0
+  const hasCacheKey = typeof body.prompt_cache_key === "string" && body.prompt_cache_key.trim().length > 0
+  if (cutTurns === 0 && !hasCacheKey) return undefined
+
+  const { bucketLabel, suffix } = buildCallGuardSuffix(totalTurns, cutTurns, opts, Date.now())
+  const nextBody = cutTurns > 0
+    ? buildFoldedChatBody(body, msgs, firstModelIdx, turns, cutTurns, `call-${cutTurns}`, opts)
+    : { ...body }
+  if (hasCacheKey) {
+    nextBody.prompt_cache_key = formatCacheKeyWithSuffix(body.prompt_cache_key, suffix)
+  }
+  if (opts.logCompactions && typeof console !== "undefined" && typeof console.log === "function") {
+    const prov = ctx && ctx.provider && ctx.provider.id ? ctx.provider.id : "upstream"
+    if (cutTurns > 0) {
+      const keptTurns = totalTurns - cutTurns
+      console.log(`[xingchi-turn-guard] chat call-guard: ${ prov } ${ totalTurns } -> ${ keptTurns } turns (bucket ${ bucketLabel }, folded 1..${ cutTurns })`)
+    } else {
+      console.log(`[xingchi-turn-guard] chat call-guard: ${ prov } ${ totalTurns } turns (bucket ${ bucketLabel })`)
+    }
   }
   return nextBody
 }
@@ -752,8 +957,23 @@ export function onProvider(body, ctx) {
   if (!matchesProvider(ctx, opts)) return undefined
 
   const protocol = ctx && ctx.protocol ? ctx.protocol : ""
-  const useTokens = opts.tokenProviders.includes(String(ctx.provider.id || "").trim().toLowerCase())
-  if (useTokens ? !opts.openMindsEnabled : !opts.turnGuardEnabled) return undefined
+  const policy = resolvePolicy(ctx, opts)
+  if (policy === "token" && !opts.openMindsEnabled) return undefined
+  if (policy === "call" && !opts.callGuardEnabled) return undefined
+  if (policy === "turn" && !opts.turnGuardEnabled) return undefined
+
+  if (policy === "call") {
+    opts.mode = "checkpoint"
+    if (protocol === "responses" || Array.isArray(body.input)) {
+      return guardCallResponsesBody(body, opts, ctx)
+    }
+    if (protocol === "chat" || Array.isArray(body.messages)) {
+      return guardCallChatBody(body, opts, ctx)
+    }
+    return undefined
+  }
+
+  const useTokens = policy === "token"
   if (protocol === "responses" || Array.isArray(body.input)) {
     if (useTokens) opts.mode = "checkpoint"
     return compactResponsesBody(body, opts, ctx, useTokens)

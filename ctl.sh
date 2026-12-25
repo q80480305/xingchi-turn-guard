@@ -156,6 +156,10 @@ opts = found.get("options") or {
     "mode": "checkpoint (默认)",
     "maxTurns": 85,
     "keepRecentTurns": 30,
+    "callRotateMinutes": 15,
+    "callRotateTurns": 20,
+    "tokenProviders": ["openminds"],
+    "callProviders": ["pirten"],
     "providers": ["xingchiapi"],
 }
 print(f"当前配置: {json.dumps(opts, ensure_ascii=False)}")

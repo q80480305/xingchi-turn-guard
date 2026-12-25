@@ -114,13 +114,49 @@
 
     </section>
 
+    <section class="card call-policy">
+      <div class="card-head">
+        <h2>按调用轮换 <span class="selection-count" id="call-count"></span></h2>
+        <label class="check-item">
+          <input type="checkbox" id="call-guard-toggle" checked>
+          <span>启用调用守护</span>
+        </label>
+      </div>
+      <p class="policy-desc">适合 Pirten 等限制单会话累计调用次数的供应商（503 重试与子代理均计入 100 次上限）。定时与按轮步长轮换会话键重置计数。</p>
+      <div id="call-provider-chips" class="chips" role="group" aria-label="按调用轮换的供应商"></div>
+      <div class="field-grid">
+        <div class="field">
+          <label for="call-rotate-minutes">定时轮换会话键</label>
+          <div class="input-row">
+            <input type="number" id="call-rotate-minutes" min="3" max="60" step="1" value="15">
+            <span class="unit">分钟</span>
+          </div>
+          <p class="hint" id="call-time-hint"></p>
+        </div>
+        <div class="field">
+          <label for="call-rotate-turns">按轮数轮换会话键</label>
+          <div class="input-row">
+            <input type="number" id="call-rotate-turns" min="5" max="60" step="1" value="20">
+            <span class="unit">轮</span>
+          </div>
+          <p class="hint" id="call-turn-hint"></p>
+        </div>
+      </div>
+      <div class="toggles-row">
+        <label class="check-item">
+          <input type="checkbox" id="call-fold-toggle" checked>
+          <span id="call-fold-label">长会话自动折叠历史（超过 80 轮或预计超 20 万 token 时生成锚点摘要，避免触发原生压缩报错）</span>
+        </label>
+      </div>
+    </section>
+
     <section class="card">
       <h2>通用设置</h2>
       <div class="field-grid compact-top">
         <div class="field">
           <label for="providers-input">生效供应商 ID（逗号分隔，<code>*</code> 选中全部）</label>
           <input type="text" id="providers-input" value="xingchiapi" placeholder="xingchiapi">
-          <p class="hint">手填 ID 后可在上方切换策略。默认 OpenMinds 按 token，其他供应商按轮数。</p>
+          <p class="hint">手填 ID 后可在上方切换策略。默认 OpenMinds 按 token，Pirten 按调用轮换，其他供应商按轮数。</p>
         </div>
         <div class="field">
           <label for="hosts-input">域名关键字（选填，逗号分隔）</label>
@@ -131,7 +167,7 @@
       <div class="toggles-row">
         <label class="check-item">
           <input type="checkbox" id="rotate-cache-key" checked>
-          <span>压缩后轮换缓存键 <code>prompt_cache_key</code></span>
+          <span>压缩后轮换缓存键 <code>prompt_cache_key</code>（按调用轮换策略始终自动轮换）</span>
         </label>
         <label class="check-item">
           <input type="checkbox" id="log-compactions" checked>

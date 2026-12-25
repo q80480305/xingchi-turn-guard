@@ -2,13 +2,21 @@ const DEFAULTS = {
   enabled: true,
   turnGuardEnabled: true,
   openMindsEnabled: true,
+  callGuardEnabled: true,
   tokenProviders: ["openminds"],
+  callProviders: ["pirten"],
   mode: "checkpoint",
   maxTurns: 85,
   keepRecentTurns: 30,
   handoffKeepTurns: 12,
   openMindsTokenBudget: 260000,
   openMindsFoldStep: 50000,
+  callRotateMinutes: 15,
+  callRotateTurns: 20,
+  callFoldEnabled: true,
+  callFoldMaxTurns: 80,
+  callFoldKeepTurns: 30,
+  callFoldTokenBudget: 200000,
   providers: ["xingchiapi"],
   hostPatterns: ["xingchiapi.com"],
   rotateCacheKey: true,
@@ -25,7 +33,11 @@ const INPUT_DEBOUNCE_MS = 650
 
 let knownProviders = []
 let tokenProviders = new Set()
+let callProviders = new Set()
 let currentMaxDigestChars = DEFAULTS.maxDigestChars
+let currentCallFoldMaxTurns = DEFAULTS.callFoldMaxTurns
+let currentCallFoldKeepTurns = DEFAULTS.callFoldKeepTurns
+let currentCallFoldTokenBudget = DEFAULTS.callFoldTokenBudget
 let lastSaveAt = 0
 let saveTimer = null
 let saveInFlight = false
@@ -184,6 +196,14 @@ function syncModeUI() {
   const budget = tokenSetting("token-budget", DEFAULTS.openMindsTokenBudget)
   document.getElementById("token-hint").textContent =
     `以 OpenMinds 的 32 万上限为例，预留 ${(320000 - budget) / 10000} 万 token。`
+  const callMinutes = Math.max(3, Math.min(60, parseInt(document.getElementById("call-rotate-minutes").value, 10) || DEFAULTS.callRotateMinutes))
+  const callTurns = Math.max(5, Math.min(60, parseInt(document.getElementById("call-rotate-turns").value, 10) || DEFAULTS.callRotateTurns))
+  document.getElementById("call-time-hint").textContent =
+    `即使重试未推进轮数，每满 ${callMinutes} 分钟也会自动切换会话键。`
+  document.getElementById("call-turn-hint").textContent =
+    `每满 ${callTurns} 轮模型回复提前切分会话键，防止突发高频调用撞上限。`
+  document.getElementById("call-fold-label").textContent =
+    `长会话自动折叠历史（超过 ${currentCallFoldMaxTurns} 轮或预计超 ${Math.round(currentCallFoldTokenBudget / 10000)} 万 token 时生成锚点摘要，避免触发原生压缩报错）`
 }
 
 function tokenSetting(id, fallback) {
@@ -192,7 +212,13 @@ function tokenSetting(id, fallback) {
   return Math.min(Number(input.max), Math.max(Number(input.min), Number(input.value))) * 10000
 }
 
-function selectProvider(provider, useTokens, selected, choices) {
+function getPolicyForKey(key) {
+  if (tokenProviders.has(key)) return "token"
+  if (callProviders.has(key)) return "call"
+  return "turn"
+}
+
+function selectProvider(provider, targetPolicy, selected, choices) {
   const field = document.getElementById("providers-input")
   const key = provider.id.toLowerCase()
   let ids = parseList(field.value)
@@ -202,16 +228,22 @@ function selectProvider(provider, useTokens, selected, choices) {
     ids = ids.filter(id => id.toLowerCase() !== key)
   } else {
     if (!active) ids.push(provider.id)
-    if (useTokens) tokenProviders.add(key)
-    else tokenProviders.delete(key)
+    tokenProviders.delete(key)
+    callProviders.delete(key)
+    if (targetPolicy === "token") tokenProviders.add(key)
+    else if (targetPolicy === "call") callProviders.add(key)
   }
   field.value = ids.join(", ")
   if (selected || !active) {
     syncHostsForProviderToggle(provider, !selected, new Set(ids.map(id => id.toLowerCase())))
   }
   renderProviderChips()
-  const policy = useTokens ? "按 token 压缩" : "按轮数压缩"
-  scheduleSave({ immediate: true, reason: selected ? `已移除 ${provider.id}` : `${provider.id} 已设为${policy}` })
+  const policyLabel = {
+    token: "按 token 压缩",
+    turn: "按轮数压缩",
+    call: "按调用轮换",
+  }[targetPolicy]
+  scheduleSave({ immediate: true, reason: selected ? `已移除 ${provider.id}` : `${provider.id} 已设为${policyLabel}` })
 }
 
 function renderProviderChips() {
@@ -227,25 +259,30 @@ function renderProviderChips() {
     if (id !== "*" && !byId.has(id.toLowerCase())) byId.set(id.toLowerCase(), { id })
   }
   const choices = Array.from(byId.values())
-  for (const useTokens of [true, false]) {
-    const box = document.getElementById(useTokens ? "token-provider-chips" : "provider-chips")
+  const groups = [
+    { policy: "token", boxId: "token-provider-chips", countId: "token-count" },
+    { policy: "turn", boxId: "provider-chips", countId: "turn-count" },
+    { policy: "call", boxId: "call-provider-chips", countId: "call-count" },
+  ]
+  for (const group of groups) {
+    const box = document.getElementById(group.boxId)
     box.replaceChildren()
     let count = 0
     for (const provider of choices) {
       const key = provider.id.toLowerCase()
       const assigned = active.has("*") || active.has(key)
-      const selected = assigned && tokenProviders.has(key) === useTokens
+      const selected = assigned && getPolicyForKey(key) === group.policy
       if (selected) count++
       const button = document.createElement("button")
       button.type = "button"
       button.className = selected ? "chip selected" : "chip"
       button.setAttribute("aria-pressed", String(selected))
       button.textContent = provider.name && provider.name !== provider.id ? `${provider.name} (${provider.id})` : provider.id
-      button.title = selected ? "取消选择" : assigned ? "从另一策略移到这里" : "加入当前策略"
-      button.addEventListener("click", () => selectProvider(provider, useTokens, selected, choices))
+      button.title = selected ? "取消选择" : assigned ? "从其他策略移到这里" : "加入当前策略"
+      button.addEventListener("click", () => selectProvider(provider, group.policy, selected, choices))
       box.appendChild(button)
     }
-    document.getElementById(useTokens ? "token-count" : "turn-count").textContent = `已选 ${count} 家`
+    document.getElementById(group.countId).textContent = `已选 ${count} 家`
     if (!choices.length) box.textContent = "可在通用设置中手动添加供应商 ID。"
   }
 }
@@ -262,17 +299,40 @@ function fillForm(raw) {
   document.getElementById("handoff-keep").value = o.handoffKeepTurns
   document.getElementById("token-budget").value = o.openMindsTokenBudget / 10000
   document.getElementById("token-step").value = o.openMindsFoldStep / 10000
+  document.getElementById("call-guard-toggle").checked = o.callGuardEnabled !== false
+  document.getElementById("call-rotate-minutes").value = o.callRotateMinutes
+  document.getElementById("call-rotate-turns").value = o.callRotateTurns
+  document.getElementById("call-fold-toggle").checked = o.callFoldEnabled !== false
   document.getElementById("rotate-cache-key").checked = o.rotateCacheKey !== false
   document.getElementById("log-compactions").checked = o.logCompactions !== false
   const parsedDigest = parseInt(String(o.maxDigestChars ?? ""), 10)
   currentMaxDigestChars = Number.isFinite(parsedDigest)
     ? Math.max(2000, Math.min(60000, parsedDigest))
     : DEFAULTS.maxDigestChars
+  const parsedCallFoldMax = parseInt(String(o.callFoldMaxTurns ?? ""), 10)
+  currentCallFoldMaxTurns = Number.isFinite(parsedCallFoldMax)
+    ? Math.max(20, Math.min(200, parsedCallFoldMax))
+    : DEFAULTS.callFoldMaxTurns
+  const parsedCallFoldKeep = parseInt(String(o.callFoldKeepTurns ?? ""), 10)
+  currentCallFoldKeepTurns = Number.isFinite(parsedCallFoldKeep)
+    ? Math.max(4, Math.min(Math.max(4, currentCallFoldMaxTurns - 10), parsedCallFoldKeep))
+    : DEFAULTS.callFoldKeepTurns
+  const parsedCallFoldBudget = parseInt(String(o.callFoldTokenBudget ?? ""), 10)
+  currentCallFoldTokenBudget = Number.isFinite(parsedCallFoldBudget)
+    ? Math.max(80000, Math.min(300000, parsedCallFoldBudget))
+    : DEFAULTS.callFoldTokenBudget
   const providers = Array.isArray(o.providers) ? o.providers : DEFAULTS.providers
   document.getElementById("providers-input").value = providers.join(", ")
   document.getElementById("token-guard-toggle").checked = o.openMindsEnabled !== false
   const tokenIds = Array.isArray(o.tokenProviders) ? o.tokenProviders : DEFAULTS.tokenProviders
   tokenProviders = new Set(tokenIds.filter(id => typeof id === "string").map(id => id.trim().toLowerCase()))
+  const callIds = Array.isArray(o.callProviders) ? o.callProviders : DEFAULTS.callProviders
+  callProviders = new Set(
+    callIds
+      .filter(id => typeof id === "string" && id.trim())
+      .map(id => id.trim().toLowerCase())
+      .filter(id => !tokenProviders.has(id))
+  )
   document.getElementById("hosts-input").value = (Array.isArray(o.hostPatterns) ? o.hostPatterns : DEFAULTS.hostPatterns).join(", ")
   syncModeUI()
   renderProviderChips()
@@ -285,6 +345,8 @@ function collectForm() {
   const maxTurns = Math.max(20, Math.min(98, parseInt(document.getElementById("max-turns").value, 10) || 85))
   const keepRecentTurns = Math.max(4, Math.min(maxTurns - 5, parseInt(document.getElementById("keep-recent").value, 10) || 30))
   const handoffKeepTurns = Math.max(4, Math.min(maxTurns - 5, parseInt(document.getElementById("handoff-keep").value, 10) || 12))
+  const callRotateMinutes = Math.max(3, Math.min(60, parseInt(document.getElementById("call-rotate-minutes").value, 10) || DEFAULTS.callRotateMinutes))
+  const callRotateTurns = Math.max(5, Math.min(60, parseInt(document.getElementById("call-rotate-turns").value, 10) || DEFAULTS.callRotateTurns))
   const providers = parseList(document.getElementById("providers-input").value)
   const rawHosts = parseList(document.getElementById("hosts-input").value)
   const hostPatterns = []
@@ -295,14 +357,22 @@ function collectForm() {
   return {
     enabled,
     turnGuardEnabled: document.getElementById("turn-guard-toggle").checked,
+    callGuardEnabled: document.getElementById("call-guard-toggle").checked,
     mode,
     maxTurns,
     keepRecentTurns,
     handoffKeepTurns,
     openMindsEnabled: document.getElementById("token-guard-toggle").checked,
     tokenProviders: Array.from(tokenProviders),
+    callProviders: Array.from(callProviders),
     openMindsTokenBudget: tokenSetting("token-budget", DEFAULTS.openMindsTokenBudget),
     openMindsFoldStep: tokenSetting("token-step", DEFAULTS.openMindsFoldStep),
+    callRotateMinutes,
+    callRotateTurns,
+    callFoldEnabled: document.getElementById("call-fold-toggle").checked,
+    callFoldMaxTurns: currentCallFoldMaxTurns,
+    callFoldKeepTurns: currentCallFoldKeepTurns,
+    callFoldTokenBudget: currentCallFoldTokenBudget,
     providers,
     hostPatterns,
     rotateCacheKey: document.getElementById("rotate-cache-key").checked,
@@ -516,7 +586,23 @@ async function init() {
   document.getElementById("turn-guard-toggle").addEventListener("change", () => {
     scheduleSave({ immediate: true })
   })
-  const fields = ["token-budget", "token-step", "max-turns", "keep-recent", "handoff-keep", "providers-input", "hosts-input"]
+  document.getElementById("call-guard-toggle").addEventListener("change", () => {
+    scheduleSave({ immediate: true })
+  })
+  document.getElementById("call-fold-toggle").addEventListener("change", () => {
+    scheduleSave({ immediate: true })
+  })
+  const fields = [
+    "token-budget",
+    "token-step",
+    "max-turns",
+    "keep-recent",
+    "handoff-keep",
+    "call-rotate-minutes",
+    "call-rotate-turns",
+    "providers-input",
+    "hosts-input",
+  ]
   fields.forEach((id) => {
     const field = document.getElementById(id)
     field.addEventListener("input", () => {
@@ -536,6 +622,8 @@ async function init() {
           "max-turns": next.maxTurns,
           "keep-recent": next.keepRecentTurns,
           "handoff-keep": next.handoffKeepTurns,
+          "call-rotate-minutes": next.callRotateMinutes,
+          "call-rotate-turns": next.callRotateTurns,
         }[id]
         syncModeUI()
       }
