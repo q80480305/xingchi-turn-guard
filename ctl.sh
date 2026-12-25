@@ -31,10 +31,123 @@ usage() {
   ./ctl.sh status                查看插件当前状态与网关调用统计
   ./ctl.sh mode <checkpoint|handoff> [maxTurns] [keepTurns]
                                  快捷切换「锚点摘要压缩 (checkpoint)」或「轻量新会话交接 (handoff)」
+  ./ctl.sh sync-headers [供应商ID...]
+                                 为「按调用轮换」供应商写入 8 个会话轮换请求头模板（默认按当前配置或 pirten，热加载生效）
+  ./ctl.sh clear-headers [供应商ID...]
+                                 清理写入的 8 个会话轮换请求头模板
   ./ctl.sh pack [输出路径.zip]    打包生成干净无隐私残留的离线分享压缩包 (.zip)
   ./ctl.sh uninstall [--purge]   卸载插件并自动清理全部配置与缓存残留；
                                  加 --purge 会连同当前插件源码目录一并彻底删除
 EOF
+}
+
+resolve_call_providers() {
+  python3 - "$MAGPIE_BIN" "$PLUGIN_DIR" "$PLUGIN_NAME" <<'PY'
+import json, subprocess, sys
+magpie_bin, plugin_dir, plugin_name = sys.argv[1:4]
+providers = []
+try:
+    out = subprocess.check_output([magpie_bin, "plugin", "list", "--json"], text=True, stderr=subprocess.DEVNULL)
+    data = json.loads(out)
+    for p in data.get("plugins") or []:
+        spec = str(p.get("spec", ""))
+        if spec == plugin_name or spec.rstrip("/") == plugin_dir.rstrip("/") or spec.endswith("/" + plugin_name):
+            opts = p.get("options") or {}
+            raw = opts.get("callProviders")
+            if isinstance(raw, list):
+                for item in raw:
+                    if isinstance(item, str) and item.strip():
+                        providers.append(item.strip())
+            break
+except Exception:
+    pass
+if not providers:
+    providers = ["pirten"]
+seen = set()
+for pid in providers:
+    low = pid.lower()
+    if low not in seen:
+        seen.add(low)
+        print(pid)
+PY
+}
+
+sync_provider_headers() {
+  local pid="$1"
+  "$MAGPIE_BIN" provider set "$pid" \
+    'header.Session-Id=${threadId}' \
+    'header.Session_id=${threadId}' \
+    'header.Conversation_id=${threadId}' \
+    'header.Thread-Id=${threadId}' \
+    'header.X-Codex-Session-Id=${threadId}' \
+    'header.X-Client-Request-Id=${threadId}' \
+    'header.X-Codex-Window-Id=${threadId}:0' \
+    'header.X-Codex-Turn-Metadata={"session_id":"${threadId}","thread_id":"${threadId}","window_id":"${threadId}:0"}'
+  echo "✓ 已为供应商 ${pid} 同步 8 个会话轮换请求头（Magpie 热加载生效，无需重启）。"
+}
+
+clear_provider_headers() {
+  local pid="$1"
+  "$MAGPIE_BIN" provider set "$pid" \
+    'header.Session-Id=' \
+    'header.Session_id=' \
+    'header.Conversation_id=' \
+    'header.Thread-Id=' \
+    'header.X-Codex-Session-Id=' \
+    'header.X-Client-Request-Id=' \
+    'header.X-Codex-Window-Id=' \
+    'header.X-Codex-Turn-Metadata='
+  echo "✓ 已清理供应商 ${pid} 的 8 个会话轮换请求头。"
+}
+
+clean_synced_headers_only() {
+  python3 - "$MAGPIE_BIN" "$MAGPIE_CFG_DIR" <<'PY'
+import json, os, subprocess, sys
+
+magpie_bin, cfg_dir = sys.argv[1:3]
+prov_file = os.path.join(cfg_dir, "providers.json")
+if not os.path.isfile(prov_file):
+    sys.exit(0)
+
+EXPECTED_HEADERS = {
+    "Session-Id": "${threadId}",
+    "Session_id": "${threadId}",
+    "Conversation_id": "${threadId}",
+    "Thread-Id": "${threadId}",
+    "X-Codex-Session-Id": "${threadId}",
+    "X-Client-Request-Id": "${threadId}",
+    "X-Codex-Window-Id": "${threadId}:0",
+    "X-Codex-Turn-Metadata": '{"session_id":"${threadId}","thread_id":"${threadId}","window_id":"${threadId}:0"}',
+}
+EXPECTED_CI = {k.lower(): v for k, v in EXPECTED_HEADERS.items()}
+
+try:
+    with open(prov_file, "r", encoding="utf-8") as f:
+        pdata = json.load(f)
+    raw_provs = pdata.get("providers") if isinstance(pdata, dict) else pdata
+    items = []
+    if isinstance(raw_provs, list):
+        items = [x for x in raw_provs if isinstance(x, dict)]
+    elif isinstance(raw_provs, dict):
+        for k, v in raw_provs.items():
+            if isinstance(v, dict):
+                item = dict(v)
+                item.setdefault("id", k)
+                items.append(item)
+    for item in items:
+        pid = str(item.get("id") or "").strip()
+        hdrs = item.get("headers") if isinstance(item.get("headers"), dict) else {}
+        if not pid or not hdrs:
+            continue
+        args = []
+        for hk, hv in hdrs.items():
+            if isinstance(hk, str) and EXPECTED_CI.get(hk.lower()) == hv:
+                args.append(f"header.{hk}=")
+        if args:
+            subprocess.run([magpie_bin, "provider", "set", pid, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+except Exception:
+    pass
+PY
 }
 
 clean_magpie_traces() {
@@ -129,10 +242,34 @@ if keep_t:
 subprocess.run([magpie_bin, "plugin", "options", name, json.dumps(opts, ensure_ascii=False)], check=True)
 PY
     ;;
+  sync-headers)
+    shift || true
+    if [ "$#" -gt 0 ]; then
+      for pid in "$@"; do
+        sync_provider_headers "$pid"
+      done
+    else
+      while IFS= read -r pid; do
+        [ -n "$pid" ] && sync_provider_headers "$pid"
+      done < <(resolve_call_providers)
+    fi
+    ;;
+  clear-headers)
+    shift || true
+    if [ "$#" -gt 0 ]; then
+      for pid in "$@"; do
+        clear_provider_headers "$pid"
+      done
+    else
+      while IFS= read -r pid; do
+        [ -n "$pid" ] && clear_provider_headers "$pid"
+      done < <(resolve_call_providers)
+    fi
+    ;;
   status)
-    python3 - "$MAGPIE_BIN" "$PLUGIN_DIR" "$PLUGIN_NAME" <<'PY'
-import json, subprocess, sys
-magpie_bin, plugin_dir, plugin_name = sys.argv[1:4]
+    python3 - "$MAGPIE_BIN" "$PLUGIN_DIR" "$PLUGIN_NAME" "$MAGPIE_CFG_DIR" <<'PY'
+import json, os, subprocess, sys
+magpie_bin, plugin_dir, plugin_name, cfg_dir = sys.argv[1:5]
 out = subprocess.check_output([magpie_bin, "plugin", "list", "--json"], text=True)
 data = json.loads(out)
 found = None
@@ -163,6 +300,56 @@ opts = found.get("options") or {
     "providers": ["xingchiapi"],
 }
 print(f"当前配置: {json.dumps(opts, ensure_ascii=False)}")
+
+EXPECTED_HEADERS = {
+    "Session-Id": "${threadId}",
+    "Session_id": "${threadId}",
+    "Conversation_id": "${threadId}",
+    "Thread-Id": "${threadId}",
+    "X-Codex-Session-Id": "${threadId}",
+    "X-Client-Request-Id": "${threadId}",
+    "X-Codex-Window-Id": "${threadId}:0",
+    "X-Codex-Turn-Metadata": '{"session_id":"${threadId}","thread_id":"${threadId}","window_id":"${threadId}:0"}',
+}
+call_providers = opts.get("callProviders")
+if not isinstance(call_providers, list):
+    call_providers = ["pirten"]
+call_providers = [p.strip() for p in call_providers if isinstance(p, str) and p.strip()]
+prov_file = os.path.join(cfg_dir, "providers.json")
+if call_providers and os.path.isfile(prov_file):
+    try:
+        with open(prov_file, "r", encoding="utf-8") as f:
+            pdata = json.load(f)
+        raw_provs = pdata.get("providers") if isinstance(pdata, dict) else pdata
+        prov_map = {}
+        if isinstance(raw_provs, list):
+            for item in raw_provs:
+                if isinstance(item, dict) and isinstance(item.get("id"), str):
+                    prov_map[item["id"].strip().lower()] = item
+        elif isinstance(raw_provs, dict):
+            for k, item in raw_provs.items():
+                if isinstance(item, dict):
+                    prov_map[str(item.get("id") or k).strip().lower()] = item
+        statuses = []
+        for pid in call_providers:
+            p = prov_map.get(pid.lower())
+            if not p:
+                statuses.append(f"{pid} (未在 Magpie 中找到)")
+                continue
+            hdrs = p.get("headers") if isinstance(p.get("headers"), dict) else {}
+            hdrs_ci = {k.lower(): v for k, v in hdrs.items() if isinstance(k, str)}
+            matched = sum(1 for hk, hv in EXPECTED_HEADERS.items() if hdrs_ci.get(hk.lower()) == hv)
+            total = len(EXPECTED_HEADERS)
+            if matched == total:
+                statuses.append(f"{pid} ✓ 已同步 ({matched}/{total})")
+            elif matched == 0:
+                statuses.append(f"{pid} ⚠ 未同步 (0/{total})，请执行 ./ctl.sh sync-headers {pid}")
+            else:
+                statuses.append(f"{pid} ⚠ 部分同步 ({matched}/{total})，请执行 ./ctl.sh sync-headers {pid}")
+        if statuses:
+            print("请求头同步: " + "；".join(statuses))
+    except Exception:
+        pass
 PY
     ;;
   pack)
@@ -198,6 +385,7 @@ PY
     ;;
   uninstall|rm|remove)
     purge="${2:-}"
+    clean_synced_headers_only
     "$MAGPIE_BIN" plugin rm "$PLUGIN_NAME" >/dev/null 2>&1 || "$MAGPIE_BIN" plugin rm "$PLUGIN_DIR" >/dev/null 2>&1 || true
     clean_magpie_traces
     echo "✓ 已从 Magpie 卸载 ${PLUGIN_NAME}，并清理全部配置、备份引用与缓存记录（无任何残留）。"

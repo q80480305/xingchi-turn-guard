@@ -14,6 +14,7 @@
       <div class="hero-main">
         <div class="title-row">
           <h1>百轮守护</h1>
+          <span class="version-badge">v1.3.1</span>
           <span id="status-pill" class="pill pill-on">已启用</span>
           <span id="autosave-badge" class="autosave-badge" aria-live="polite">更改自动保存</span>
         </div>
@@ -122,7 +123,7 @@
           <span>启用调用守护</span>
         </label>
       </div>
-      <p class="policy-desc">适合 Pirten 等限制单会话累计调用次数的供应商（503 重试与子代理均计入 100 次上限）。定时与按轮步长轮换会话键重置计数。</p>
+      <p class="policy-desc">适合 Pirten 等限制单会话累计调用次数的供应商（503 重试与子代理均计入 100 次上限）。定时与按轮步长轮换标准 UUIDv7 会话标识重置计数。</p>
       <div id="call-provider-chips" class="chips" role="group" aria-label="按调用轮换的供应商"></div>
       <div class="field-grid">
         <div class="field">
@@ -147,6 +148,22 @@
           <input type="checkbox" id="call-fold-toggle" checked>
           <span id="call-fold-label">长会话自动折叠历史（超过 80 轮或预计超 20 万 token 时生成锚点摘要，避免触发原生压缩报错）</span>
         </label>
+      </div>
+      <div class="header-sync-box">
+        <div class="header-sync-head">
+          <div class="header-sync-title">首次配置需同步 HTTP 会话请求头（一次性操作，无需重启 Magpie）</div>
+          <div class="header-sync-actions">
+            <button type="button" id="copy-sync-cmd-btn" class="btn-secondary btn-compact">一键复制命令</button>
+            <span id="copy-sync-status" class="copy-status" aria-live="polite"></span>
+          </div>
+        </div>
+        <p class="hint">
+          Codex Desktop / CLI 会在 HTTP 请求头中透传原始会话 ID。在终端执行一次下方命令让 Magpie 用轮换后的 <code>${threadId}</code> 覆写请求头，旧会话重试即可立即恢复：
+        </p>
+        <pre class="cmd-preview"><code id="call-sync-cmd"></code></pre>
+        <p class="hint">
+          本地目录安装也可直接执行 <code>./ctl.sh sync-headers</code>（清理请用 <code>./ctl.sh clear-headers</code>）；macOS 若终端未将 <code>magpie</code> 加入 PATH，可将命令首词替换为 <code>/Applications/magpie.app/Contents/MacOS/magpie</code>。
+        </p>
       </div>
     </section>
 

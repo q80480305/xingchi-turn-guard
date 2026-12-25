@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 按 token 压缩（如 OpenMinds） | Responses 请求的预估上下文超过 26 万 token | 每批折叠约 5 万 token 的早期历史，按需重复 |
 | 按轮数压缩（如星驰） | 模型回复超过 85 轮 | 可选锚点摘要或轻量交接，默认分别保留至少 30 或 12 轮 |
-| 按调用轮换（如 Pirten） | 每满 15 分钟或每满 20 轮回复 | 确定性轮换会话键 `prompt_cache_key` 重置累计调用计数；长会话自动折叠历史防超上下文 |
+| 按调用轮换（如 Pirten） | 每满 15 分钟或每满 20 轮回复 | 确定性轮换标准 UUIDv7 会话标识（`prompt_cache_key`、`client_metadata` 并联动 `${threadId}` 请求头模板）重置累计调用计数；长会话自动折叠历史防超上下文 |
 
 在任一策略卡片内点击供应商即可选中。在其他卡片点击同一供应商会切换策略，再点已选标签可取消选择。手填的供应商 ID 也会出现在三张卡片中。升级时保留已选范围，默认将 `openminds` 分到 token 策略、`pirten` 分到调用轮换策略，其余供应商分到轮数策略。
 
@@ -40,9 +40,31 @@
 
 ## Pirten 的单会话 100 次累计调用上限
 
-Pirten 按 `prompt_cache_key` 统计单会话累计调用次数（包括 503 重试、499 中断和子代理并发请求），满 100 次会返回 `本会话累计调用已达 100 次上限`，且不支持原生上下文压缩。仅按 85 轮压缩在重试高峰或子代理并发时仍可能在单个阶段内突破 100 次。
+Pirten 会按会话标识统计单会话累计调用次数（包括 503 重试、499 中断和子代理并发请求），满 100 次会返回 `本会话累计调用已达 100 次上限`，且不支持原生上下文压缩。Codex Desktop / CLI 除了在请求体携带 `prompt_cache_key` 与 `client_metadata` 外，还会在 HTTP 请求头透传 `Session-Id`、`Thread-Id`、`X-Client-Request-Id`、`X-Codex-Window-Id`、`X-Codex-Turn-Metadata`（旧版 CLI 为 `Session_id`、`Conversation_id`、`X-Codex-Session-Id`）。仅修改 `prompt_cache_key` 后缀无法阻断旧请求头继续累计计数。
 
-在「按调用轮换」中选择 `pirten` 后，插件会在多 VM 池下使用确定性时间窗（默认每 15 分钟）与轮数步长（默认每 20 轮）联合轮换 `prompt_cache_key`，既保证同一窗口内的 Prompt Cache 命中率，又提前重置上游调用计数。同时默认开启长会话自动折叠（超过 80 轮或预计超 20 万 token 时生成锚点摘要），避免上下文膨胀触发原生 `/compact` 报错；已撞上 100 次上限的会话切到此策略后直接重试即可恢复。
+在「按调用轮换」中选择 `pirten` 后，插件会在多 VM 池下按确定性时间窗（默认每 15 分钟）与轮数步长（默认每 20 轮）联合生成全新 RFC 9562 UUIDv7，同步替换 `prompt_cache_key` 与 `client_metadata` 中的会话字段（同时保留其余元数据字段并隔离不同子代理线程），并在长会话自动折叠历史（默认超过 80 轮或预计超 20 万 token 时生成锚点摘要）。
+
+为确保透传的 HTTP 会话头也一并切换且无原 UUID 残留，首次启用后需执行一次请求头模板同步（支持热加载，无需重启 Magpie；也可在「百轮守护」面板的「按调用轮换」卡片内一键复制命令）：
+
+```bash
+# 本地目录安装：一键同步当前配置的按调用轮换供应商（默认 pirten）
+./ctl.sh sync-headers pirten
+
+# 或 GitHub 安装（跨平台通用）：直接调用 Magpie 原生命令
+magpie provider set pirten \
+  'header.Session-Id=${threadId}' \
+  'header.Session_id=${threadId}' \
+  'header.Conversation_id=${threadId}' \
+  'header.Thread-Id=${threadId}' \
+  'header.X-Codex-Session-Id=${threadId}' \
+  'header.X-Client-Request-Id=${threadId}' \
+  'header.X-Codex-Window-Id=${threadId}:0' \
+  'header.X-Codex-Turn-Metadata={"session_id":"${threadId}","thread_id":"${threadId}","window_id":"${threadId}:0"}'
+```
+
+> 提示：macOS 若终端提示 `command not found: magpie`，可将命令中的 `magpie` 替换为 `/Applications/magpie.app/Contents/MacOS/magpie`（`./ctl.sh` 会自动探测该路径）。
+
+完成后，即使已经撞上 100 次上限的旧会话直接重试也会立即恢复；若日后停用插件，`${threadId}` 会自动回落到客户端原始会话 ID，或执行 `./ctl.sh clear-headers pirten` 一键移除上述模板头。
 
 ## 安装方式
 
@@ -67,6 +89,7 @@ magpie plugin add ./xingchi-turn-guard
 
 - **从 GitHub 默认分支安装**时，Magpie 检测到新提交后会在「插件 › 已安装」显示更新。可在该页更新，或用 `magpie plugin update` 更新所有可更新的插件。此插件默认手动更新，按需在插件页面开启自动更新。
 - **从 ZIP 或本地目录安装**时，请下载新包并替换原目录中的插件文件。固定到特定提交的安装也不会跟随默认分支更新。
+- **桌面端界面刷新说明**：Magpie 后端会立即热重载修改后的中间件代码，但桌面端对已打开过的插件页面会保留 `<iframe>` 缓存（离开页面 10 分钟后才会自动卸载）。本地更新文件后若左侧「百轮守护」页仍显示旧界面，在 **扩展 › 插件** 把「百轮守护」先关再开（约 2 秒，不断网关），即可立刻看到标题旁的新版本号（如 `v1.3.1`）与最新界面。
 
 详见 [Magpie 插件更新说明](https://usemagpie.ai/docs/zh/plugins)。
 
@@ -93,6 +116,10 @@ magpie plugin add ./xingchi-turn-guard
 
 # 切换回「锚点摘要压缩」模式（85 轮触发，保留最近 30 轮）
 ./ctl.sh mode checkpoint 85 30
+
+# 为 Pirten 等「按调用轮换」供应商写入 / 清理 HTTP 会话轮换请求头模板（热加载生效）
+./ctl.sh sync-headers pirten
+./ctl.sh clear-headers pirten
 
 # 生成干净的可分享离线分发包（自动排除 .DS_Store / .git 等无关文件）
 ./ctl.sh pack

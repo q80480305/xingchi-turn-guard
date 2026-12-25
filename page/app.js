@@ -30,6 +30,16 @@ const KNOWN_PROVIDER_HOSTS = {
 
 const MIN_SAVE_INTERVAL_MS = 1150
 const INPUT_DEBOUNCE_MS = 650
+const CALL_SYNC_HEADER_ARGS = [
+  "'header.Session-Id=${threadId}'",
+  "'header.Session_id=${threadId}'",
+  "'header.Conversation_id=${threadId}'",
+  "'header.Thread-Id=${threadId}'",
+  "'header.X-Codex-Session-Id=${threadId}'",
+  "'header.X-Client-Request-Id=${threadId}'",
+  "'header.X-Codex-Window-Id=${threadId}:0'",
+  `'header.X-Codex-Turn-Metadata={"session_id":"\${threadId}","thread_id":"\${threadId}","window_id":"\${threadId}:0"}'`,
+]
 
 let knownProviders = []
 let tokenProviders = new Set()
@@ -46,6 +56,8 @@ let pendingNormalize = false
 let lastSavedSerialized = ""
 let toastTimer = null
 let badgeTimer = null
+let copyStatusTimer = null
+let currentSyncCommand = ""
 
 function parseList(str, fallback = null) {
   const seen = new Set()
@@ -199,11 +211,79 @@ function syncModeUI() {
   const callMinutes = Math.max(3, Math.min(60, parseInt(document.getElementById("call-rotate-minutes").value, 10) || DEFAULTS.callRotateMinutes))
   const callTurns = Math.max(5, Math.min(60, parseInt(document.getElementById("call-rotate-turns").value, 10) || DEFAULTS.callRotateTurns))
   document.getElementById("call-time-hint").textContent =
-    `即使重试未推进轮数，每满 ${callMinutes} 分钟也会自动切换会话键。`
+    `即使重试未推进轮数，每满 ${callMinutes} 分钟也会自动切换会话标识。`
   document.getElementById("call-turn-hint").textContent =
-    `每满 ${callTurns} 轮模型回复提前切分会话键，防止突发高频调用撞上限。`
+    `每满 ${callTurns} 轮模型回复提前切换会话标识，防止突发高频调用撞上限。`
   document.getElementById("call-fold-label").textContent =
     `长会话自动折叠历史（超过 ${currentCallFoldMaxTurns} 轮或预计超 ${Math.round(currentCallFoldTokenBudget / 10000)} 万 token 时生成锚点摘要，避免触发原生压缩报错）`
+}
+
+function quoteShellArg(raw) {
+  const text = String(raw || "").trim()
+  if (/^[A-Za-z0-9._-]+$/.test(text)) return text
+  return `'${text.replace(/'/g, "'\\''")}'`
+}
+
+function buildSyncHeadersCommand(targetIds) {
+  const list = targetIds.length ? targetIds : ["pirten"]
+  return list
+    .map((pid) => `magpie provider set ${quoteShellArg(pid)} \\\n  ${CALL_SYNC_HEADER_ARGS.join(" \\\n  ")}`)
+    .join("\n\n")
+}
+
+function renderCallSyncCommand(choices, active) {
+  const selectedIds = []
+  for (const provider of choices) {
+    const key = provider.id.toLowerCase()
+    if ((active.has("*") || active.has(key)) && getPolicyForKey(key) === "call") {
+      selectedIds.push(provider.id)
+    }
+  }
+  const fallbackIds = selectedIds.length
+    ? selectedIds
+    : Array.from(callProviders).filter(Boolean)
+  currentSyncCommand = buildSyncHeadersCommand(fallbackIds)
+  const codeEl = document.getElementById("call-sync-cmd")
+  if (codeEl) codeEl.textContent = currentSyncCommand
+}
+
+async function copyText(text) {
+  if (typeof magpie !== "undefined" && typeof magpie.copy === "function") {
+    await magpie.copy(text)
+    return true
+  }
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    await navigator.clipboard.writeText(text)
+    return true
+  }
+  const ta = document.createElement("textarea")
+  ta.value = text
+  ta.setAttribute("readonly", "")
+  ta.style.position = "fixed"
+  ta.style.opacity = "0"
+  document.body.appendChild(ta)
+  ta.select()
+  const ok = document.execCommand("copy")
+  document.body.removeChild(ta)
+  return ok
+}
+
+function showCopyStatus(msg, isError = false) {
+  const el = document.getElementById("copy-sync-status")
+  if (!el) return
+  if (copyStatusTimer) {
+    clearTimeout(copyStatusTimer)
+    copyStatusTimer = null
+  }
+  el.textContent = msg
+  el.className = isError ? "copy-status is-error" : "copy-status"
+  if (msg) {
+    copyStatusTimer = setTimeout(() => {
+      el.textContent = ""
+      el.className = "copy-status"
+      copyStatusTimer = null
+    }, 2400)
+  }
 }
 
 function tokenSetting(id, fallback) {
@@ -285,6 +365,7 @@ function renderProviderChips() {
     document.getElementById(group.countId).textContent = `已选 ${count} 家`
     if (!choices.length) box.textContent = "可在通用设置中手动添加供应商 ID。"
   }
+  renderCallSyncCommand(choices, active)
 }
 
 function fillForm(raw) {
@@ -641,6 +722,19 @@ async function init() {
     fillForm(DEFAULTS)
     scheduleSave({ immediate: true, reason: "reset", normalize: true })
   })
+
+  const copyBtn = document.getElementById("copy-sync-cmd-btn")
+  if (copyBtn) {
+    copyBtn.addEventListener("click", async () => {
+      if (!currentSyncCommand) return
+      try {
+        const ok = await copyText(currentSyncCommand)
+        showCopyStatus(ok ? "已复制 ✓" : "复制失败，请手动选中复制", !ok)
+      } catch {
+        showCopyStatus("复制失败，请手动选中复制", true)
+      }
+    })
+  }
 }
 
 init()

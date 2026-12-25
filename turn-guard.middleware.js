@@ -235,26 +235,154 @@ function deriveResponsesCacheBase(body, firstModelIdx) {
   return `tg-${hashStringBase36(seed)}`
 }
 
-function formatCacheKeyWithSuffix(baseKey, suffix) {
-  const cleaned = stripCallGuardSuffix(String(baseKey || "").trim())
-  const combined = `${cleaned}${suffix}`
-  if (combined.length <= 64) return combined
-  const hashTag = hashStringBase36(cleaned).slice(0, 7)
-  const prefixLimit = Math.max(8, 64 - suffix.length - hashTag.length - 1)
-  return `${cleaned.slice(0, prefixLimit)}-${hashTag}${suffix}`.slice(0, 64)
+function hash32Avalanche(text, seed) {
+  let hash = (2166136261 ^ (seed >>> 0)) >>> 0
+  for (let index = 0; index < text.length; index++) {
+    hash ^= text.charCodeAt(index)
+    hash = Math.imul(hash, 16777619) >>> 0
+  }
+  hash ^= hash >>> 16
+  hash = Math.imul(hash, 0x85ebca6b) >>> 0
+  hash ^= hash >>> 13
+  hash = Math.imul(hash, 0xc2b2ae35) >>> 0
+  hash ^= hash >>> 16
+  return hash >>> 0
 }
 
-function buildCallGuardSuffix(totalTurns, cutTurns, opts, nowMs) {
+function buildRotatedSessionUuid(seedKey, bucketLabel, bucketStartMs) {
+  const material = `tg-v1|${String(seedKey || "")}|${String(bucketLabel || "")}`
+  const h1 = hash32Avalanche(material, 0x13579bdf)
+  const h2 = hash32Avalanche(material, 0x2468ace1)
+  const h3 = hash32Avalanche(material, 0x9e3779b9)
+  const h4 = hash32Avalanche(material, 0x7f4a7c15)
+  const baseMs = Number.isFinite(bucketStartMs) ? Math.floor(bucketStartMs) : 0
+  const tsMs = Math.max(0, baseMs - (h1 & 0x3fff))
+  const part1 = (Math.floor(tsMs / 0x10000) >>> 0).toString(16).padStart(8, "0")
+  const part2 = ((tsMs >>> 0) & 0xffff).toString(16).padStart(4, "0")
+  const part3 = (0x7000 | ((h1 >>> 14) & 0x0fff)).toString(16).padStart(4, "0")
+  const part4 = (0x8000 | (h2 & 0x3fff)).toString(16).padStart(4, "0")
+  const part5 =
+    ((h3 >>> 16) & 0xffff).toString(16).padStart(4, "0") +
+    (h4 >>> 0).toString(16).padStart(8, "0")
+  return `${part1}-${part2}-${part3}-${part4}-${part5}`
+}
+
+function parseJsonObjectSafe(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return null
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function extractClientMetadataIds(clientMetadata) {
+  if (!clientMetadata || typeof clientMetadata !== "object" || Array.isArray(clientMetadata)) {
+    return { threadId: "", sessionId: "" }
+  }
+  const turnMeta = parseJsonObjectSafe(clientMetadata["x-codex-turn-metadata"])
+  const rawThread =
+    (typeof clientMetadata.thread_id === "string" && clientMetadata.thread_id.trim()) ||
+    (turnMeta && typeof turnMeta.thread_id === "string" && turnMeta.thread_id.trim()) ||
+    ""
+  const rawSession =
+    (typeof clientMetadata.session_id === "string" && clientMetadata.session_id.trim()) ||
+    (turnMeta && typeof turnMeta.session_id === "string" && turnMeta.session_id.trim()) ||
+    ""
+  return {
+    threadId: rawThread ? stripCallGuardSuffix(rawThread) : "",
+    sessionId: rawSession ? stripCallGuardSuffix(rawSession) : "",
+  }
+}
+
+function buildCallSeedKey(rawCacheKey, clientMetadata, fallbackKey) {
+  const cleanedCache = typeof rawCacheKey === "string" && rawCacheKey.trim()
+    ? stripCallGuardSuffix(rawCacheKey.trim())
+    : ""
+  const metaIds = extractClientMetadataIds(clientMetadata)
+  const primaryKey = cleanedCache || metaIds.threadId || metaIds.sessionId || fallbackKey
+  const extraId =
+    metaIds.threadId && metaIds.threadId !== primaryKey
+      ? metaIds.threadId
+      : metaIds.sessionId && metaIds.sessionId !== primaryKey
+        ? metaIds.sessionId
+        : ""
+  return extraId ? `${primaryKey}|${extraId}` : primaryKey
+}
+
+function rewriteWindowId(rawWindowId, rotatedUuid) {
+  if (typeof rawWindowId === "string") {
+    const colonIdx = rawWindowId.lastIndexOf(":")
+    if (colonIdx > 0 && colonIdx < rawWindowId.length - 1) {
+      return `${rotatedUuid}${rawWindowId.slice(colonIdx)}`
+    }
+  }
+  return `${rotatedUuid}:0`
+}
+
+function rewriteParentMetaFields(target, rotatedUuid, bucketLabel, bucketStartMs) {
+  if (!target || typeof target !== "object") return
+  if (typeof target.agent_thread_id === "string" && target.agent_thread_id.trim()) {
+    target.agent_thread_id = rotatedUuid
+  }
+  const parentKeys = ["parent_session_id", "parent_thread_id", "forked_from_thread_id"]
+  for (let idx = 0; idx < parentKeys.length; idx++) {
+    const key = parentKeys[idx]
+    const raw = target[key]
+    if (typeof raw === "string" && raw.trim()) {
+      const cleaned = stripCallGuardSuffix(raw.trim())
+      target[key] = buildRotatedSessionUuid(`${cleaned}|parent`, bucketLabel, bucketStartMs)
+    }
+  }
+}
+
+function rewriteCallClientMetadata(body, rotatedUuid, rotatedCtxWinUuid, bucketLabel, bucketStartMs, ensureMinimal) {
+  const existing = body && body.client_metadata && typeof body.client_metadata === "object" && !Array.isArray(body.client_metadata)
+    ? body.client_metadata
+    : null
+  if (!existing && !ensureMinimal) return undefined
+  const meta = existing ? { ...existing } : {}
+  meta.session_id = rotatedUuid
+  meta.thread_id = rotatedUuid
+  if (typeof meta.conversation_id === "string") meta.conversation_id = rotatedUuid
+  if (typeof meta["x-codex-session-id"] === "string") meta["x-codex-session-id"] = rotatedUuid
+  if (typeof meta["x-client-request-id"] === "string") meta["x-client-request-id"] = rotatedUuid
+  if (typeof meta["x-codex-window-id"] === "string") {
+    meta["x-codex-window-id"] = rewriteWindowId(meta["x-codex-window-id"], rotatedUuid)
+  }
+  if (typeof meta.window_id === "string") {
+    meta.window_id = rewriteWindowId(meta.window_id, rotatedUuid)
+  }
+  if (typeof meta.context_window_id === "string") meta.context_window_id = rotatedCtxWinUuid
+  rewriteParentMetaFields(meta, rotatedUuid, bucketLabel, bucketStartMs)
+
+  const parsedTurnMeta = parseJsonObjectSafe(meta["x-codex-turn-metadata"])
+  const turnMeta = parsedTurnMeta ? { ...parsedTurnMeta } : {}
+  turnMeta.session_id = rotatedUuid
+  turnMeta.thread_id = rotatedUuid
+  if (typeof turnMeta.conversation_id === "string") turnMeta.conversation_id = rotatedUuid
+  if (typeof turnMeta.window_id === "string") {
+    turnMeta.window_id = rewriteWindowId(turnMeta.window_id, rotatedUuid)
+  }
+  if (typeof turnMeta.context_window_id === "string") turnMeta.context_window_id = rotatedCtxWinUuid
+  rewriteParentMetaFields(turnMeta, rotatedUuid, bucketLabel, bucketStartMs)
+  meta["x-codex-turn-metadata"] = JSON.stringify(turnMeta)
+  return meta
+}
+
+function buildCallGuardBucket(totalTurns, cutTurns, opts, nowMs) {
   const windowMs = opts.callRotateMinutes * 60 * 1000
   const timeBucket = Math.floor(nowMs / windowMs)
+  const bucketStartMs = timeBucket * windowMs
   const turnBucket = Math.floor(totalTurns / opts.callRotateTurns)
   const foldTag = cutTurns > 0 ? `-f${cutTurns}` : ""
   const bucketLabel = `cg${turnBucket}-${timeBucket.toString(36)}${foldTag}`
   return {
     turnBucket,
     timeBucket,
+    bucketStartMs,
     bucketLabel,
-    suffix: `-${bucketLabel}`,
   }
 }
 
@@ -684,28 +812,30 @@ function guardCallResponsesBody(body, opts, ctx) {
     cutTurns = Math.max(turnCut, tokenCut)
   }
 
-  const { bucketLabel, suffix } = buildCallGuardSuffix(totalTurns, cutTurns, opts, Date.now())
-  const rawCacheKey = typeof body.prompt_cache_key === "string" && body.prompt_cache_key.trim()
-    ? body.prompt_cache_key.trim()
-    : deriveResponsesCacheBase(body, firstModelIdx)
-  const rotatedCacheKey = formatCacheKeyWithSuffix(rawCacheKey, suffix)
+  const { bucketLabel, bucketStartMs } = buildCallGuardBucket(totalTurns, cutTurns, opts, Date.now())
+  const fallbackKey = deriveResponsesCacheBase(body, firstModelIdx)
+  const seedKey = buildCallSeedKey(body.prompt_cache_key, body.client_metadata, fallbackKey)
+  const rotatedUuid = buildRotatedSessionUuid(seedKey, bucketLabel, bucketStartMs)
+  const rotatedCtxWinUuid = buildRotatedSessionUuid(`${seedKey}|ctx`, bucketLabel, bucketStartMs)
 
   let nextBody
   if (cutTurns > 0) {
     nextBody = buildFoldedResponsesBody(body, input, firstModelIdx, turns, protectedItems, cutTurns, `call-${cutTurns}`, opts)
-    nextBody.prompt_cache_key = rotatedCacheKey
+    nextBody.prompt_cache_key = rotatedUuid
   } else {
-    nextBody = { ...body, prompt_cache_key: rotatedCacheKey }
+    nextBody = { ...body, prompt_cache_key: rotatedUuid }
   }
+  nextBody.client_metadata = rewriteCallClientMetadata(nextBody, rotatedUuid, rotatedCtxWinUuid, bucketLabel, bucketStartMs, true)
 
   if (opts.logCompactions && typeof console !== "undefined" && typeof console.log === "function") {
     const prov = ctx && ctx.provider && ctx.provider.id ? ctx.provider.id : "upstream"
     const mdl = body.model || (ctx && ctx.model) || ""
+    const sidShort = `${rotatedUuid.slice(0, 8)}..${rotatedUuid.slice(-6)}`
     if (cutTurns > 0) {
       const keptTurns = totalTurns - cutTurns
-      console.log(`[xingchi-turn-guard] call-guard: ${ prov } (${ mdl }) ${ totalTurns } -> ${ keptTurns } turns (bucket ${ bucketLabel }, folded 1..${ cutTurns })`)
+      console.log(`[xingchi-turn-guard] call-guard: ${ prov } (${ mdl }) ${ totalTurns } -> ${ keptTurns } turns (bucket ${ bucketLabel }, sid ${ sidShort }, folded 1..${ cutTurns })`)
     } else {
-      console.log(`[xingchi-turn-guard] call-guard: ${ prov } (${ mdl }) ${ totalTurns } turns (bucket ${ bucketLabel })`)
+      console.log(`[xingchi-turn-guard] call-guard: ${ prov } (${ mdl }) ${ totalTurns } turns (bucket ${ bucketLabel }, sid ${ sidShort })`)
     }
   }
   return nextBody
@@ -830,22 +960,33 @@ function guardCallChatBody(body, opts, ctx) {
     ? computeAlignedCallTurnCut(totalTurns, opts)
     : 0
   const hasCacheKey = typeof body.prompt_cache_key === "string" && body.prompt_cache_key.trim().length > 0
-  if (cutTurns === 0 && !hasCacheKey) return undefined
+  const hasClientMetadata = Boolean(
+    body.client_metadata && typeof body.client_metadata === "object" && !Array.isArray(body.client_metadata)
+  )
+  if (cutTurns === 0 && !hasCacheKey && !hasClientMetadata) return undefined
 
-  const { bucketLabel, suffix } = buildCallGuardSuffix(totalTurns, cutTurns, opts, Date.now())
+  const { bucketLabel, bucketStartMs } = buildCallGuardBucket(totalTurns, cutTurns, opts, Date.now())
+  const seedKey = buildCallSeedKey(body.prompt_cache_key, body.client_metadata, String(body.model || "chat"))
+  const rotatedUuid = buildRotatedSessionUuid(seedKey, bucketLabel, bucketStartMs)
+  const rotatedCtxWinUuid = buildRotatedSessionUuid(`${seedKey}|ctx`, bucketLabel, bucketStartMs)
+
   const nextBody = cutTurns > 0
     ? buildFoldedChatBody(body, msgs, firstModelIdx, turns, cutTurns, `call-${cutTurns}`, opts)
     : { ...body }
   if (hasCacheKey) {
-    nextBody.prompt_cache_key = formatCacheKeyWithSuffix(body.prompt_cache_key, suffix)
+    nextBody.prompt_cache_key = rotatedUuid
+  }
+  if (hasClientMetadata) {
+    nextBody.client_metadata = rewriteCallClientMetadata(nextBody, rotatedUuid, rotatedCtxWinUuid, bucketLabel, bucketStartMs, false)
   }
   if (opts.logCompactions && typeof console !== "undefined" && typeof console.log === "function") {
     const prov = ctx && ctx.provider && ctx.provider.id ? ctx.provider.id : "upstream"
+    const sidShort = `${rotatedUuid.slice(0, 8)}..${rotatedUuid.slice(-6)}`
     if (cutTurns > 0) {
       const keptTurns = totalTurns - cutTurns
-      console.log(`[xingchi-turn-guard] chat call-guard: ${ prov } ${ totalTurns } -> ${ keptTurns } turns (bucket ${ bucketLabel }, folded 1..${ cutTurns })`)
+      console.log(`[xingchi-turn-guard] chat call-guard: ${ prov } ${ totalTurns } -> ${ keptTurns } turns (bucket ${ bucketLabel }, sid ${ sidShort }, folded 1..${ cutTurns })`)
     } else {
-      console.log(`[xingchi-turn-guard] chat call-guard: ${ prov } ${ totalTurns } turns (bucket ${ bucketLabel })`)
+      console.log(`[xingchi-turn-guard] chat call-guard: ${ prov } ${ totalTurns } turns (bucket ${ bucketLabel }, sid ${ sidShort })`)
     }
   }
   return nextBody
