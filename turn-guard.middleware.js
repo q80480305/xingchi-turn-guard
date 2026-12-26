@@ -12,9 +12,9 @@ const DEFAULT_OPTIONS = {
   openMindsTokenBudget: 260000,
   openMindsFoldStep: 50000,
   callGuardEnabled: true,
-  callPolicyVersion: 2,
+  callPolicyVersion: 3,
   callRotateMinutes: 0,
-  callRotateTurns: 60,
+  callRotateTurns: 75,
   callFoldEnabled: true,
   callFoldMaxTurns: 80,
   callFoldKeepTurns: 20,
@@ -232,6 +232,10 @@ function resolveOptions(raw) {
     ? src.hostPatterns.map(normalizeHostPattern).filter(Boolean)
     : DEFAULT_OPTIONS.hostPatterns
   const callPolicyVersion = clampInt(src.callPolicyVersion, 1, 1, 99)
+  const isPreviousCallDefaults =
+    callPolicyVersion === 2 &&
+    clampInt(src.callRotateMinutes, DEFAULT_OPTIONS.callRotateMinutes, 0, 360) === 0 &&
+    clampInt(src.callRotateTurns, -1, -1, 1000) === 60
   const isLegacyCallDefaults =
     !src.callPolicyVersion &&
     clampInt(src.callRotateMinutes, -1, -1, 1000) === 15 &&
@@ -242,7 +246,7 @@ function resolveOptions(raw) {
   const parsedCallRotateMinutes = clampInt(rawCallRotateMinutes, DEFAULT_OPTIONS.callRotateMinutes, 0, 360)
   const callRotateMinutes = parsedCallRotateMinutes === 0 ? 0 : Math.max(15, parsedCallRotateMinutes)
   const callRotateTurns = clampInt(
-    isLegacyCallDefaults ? DEFAULT_OPTIONS.callRotateTurns : src.callRotateTurns,
+    isLegacyCallDefaults || isPreviousCallDefaults ? DEFAULT_OPTIONS.callRotateTurns : src.callRotateTurns,
     DEFAULT_OPTIONS.callRotateTurns,
     15,
     85
@@ -274,7 +278,7 @@ function resolveOptions(raw) {
       : DEFAULT_OPTIONS.callProviders,
     openMindsTokenBudget: clampInt(src.openMindsTokenBudget, DEFAULT_OPTIONS.openMindsTokenBudget, 100000, 300000),
     openMindsFoldStep: clampInt(src.openMindsFoldStep, DEFAULT_OPTIONS.openMindsFoldStep, 10000, 80000),
-    callPolicyVersion: isLegacyCallDefaults ? DEFAULT_OPTIONS.callPolicyVersion : callPolicyVersion,
+    callPolicyVersion: isLegacyCallDefaults || isPreviousCallDefaults ? DEFAULT_OPTIONS.callPolicyVersion : callPolicyVersion,
     callRotateMinutes,
     callRotateTurns,
     callFoldEnabled: src.callFoldEnabled !== false,
@@ -670,6 +674,72 @@ function messageHasImagePart(item) {
   return false
 }
 
+function cleanRetainedInstructionText(text) {
+  if (typeof text !== "string") return ""
+  return text
+    .replace(/<current_time_reminder\b[^>]*>[\s\S]*?<\/current_time_reminder>/gi, "")
+    .replace(/<codex_apps_client_time_context\b[^>]*>[\s\S]*?<\/codex_apps_client_time_context>/gi, "")
+    .replace(/<command_sessions\b[^>]*>[\s\S]*?<\/command_sessions>/gi, "")
+    .replace(/<turn_aborted\b[^>]*>[\s\S]*?<\/turn_aborted>/gi, "")
+    .replace(/<model_switch\b[^>]*>[\s\S]*?<\/model_switch>/gi, "")
+    .replace(/The task deadline is [^\r\n<]+? UTC/gi, "")
+    .trim()
+}
+
+function sanitizeRetainedInstruction(item) {
+  if (!item || typeof item !== "object") return null
+  if (typeof item.content === "string") {
+    const content = cleanRetainedInstructionText(item.content)
+    return content ? { ...item, content } : null
+  }
+  if (!Array.isArray(item.content)) return item
+
+  const content = []
+  for (let index = 0; index < item.content.length; index++) {
+    const part = item.content[index]
+    if (part && typeof part === "object" && typeof part.text === "string") {
+      const text = cleanRetainedInstructionText(part.text)
+      if (text) content.push({ ...part, text })
+    } else {
+      content.push(part)
+    }
+  }
+  return content.length > 0 ? { ...item, content } : null
+}
+
+function instructionContentKey(item) {
+  const content = item && item.content
+  if (typeof content === "string") return content.replace(/\s+/g, " ").trim()
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (part && typeof part === "object" && typeof part.text === "string") {
+          return part.text.replace(/\s+/g, " ").trim()
+        }
+        return JSON.stringify(part)
+      })
+      .join("|")
+  }
+  return JSON.stringify(content) || ""
+}
+
+function selectRetainedInstructions(items, startIdx, endIdx) {
+  const latestByContent = new Map()
+  for (let index = startIdx; index < endIdx; index++) {
+    const item = items[index]
+    if (!item || (item.role !== "system" && item.role !== "developer")) continue
+    const sanitized = sanitizeRetainedInstruction(item)
+    if (!sanitized) continue
+    const key = `${sanitized.role}\n${instructionContentKey(sanitized)}`
+    latestByContent.set(key, { index, item: sanitized })
+  }
+  return new Map(
+    Array.from(latestByContent.values())
+      .sort((left, right) => left.index - right.index)
+      .map(({ index, item }) => [index, item])
+  )
+}
+
 function selectProtectedFoldedUsers(items, startIdx, endIdx, maxCount) {
   const allGenuine = []
   const compactGenuine = []
@@ -841,8 +911,7 @@ function buildResponsesDigest(foldedItems, meta, opts) {
   const sections = []
   sections.push(
     `<${tag} epoch="${meta.epoch}" folded_turns="1..${meta.cutTurns}">\n` +
-    `Another language model started to solve this problem and completed the first ${meta.cutTurns} model turns. ` +
-    `To stay within upstream limits, earlier turns were folded into this structured handoff summary. Recent turns follow below.\n` +
+    `Earlier turns were folded into this structured continuation summary. Recent turns follow below.\n` +
     `【${title}】`
   )
 
@@ -918,7 +987,7 @@ function segmentResponsesInput(input) {
   return { firstModelIdx, turns }
 }
 
-function buildFoldedResponsesBody(body, input, firstModelIdx, turns, protectedItems, cutTurns, digestEpoch, opts) {
+function buildFoldedResponsesBody(body, input, firstModelIdx, turns, protectedItems, cutTurns, digestEpoch, opts, retainedInstructions) {
   const totalTurns = turns.length
   const rawCutIdx = turns[cutTurns - 1].afterToolsEnd + 1
   const foldedCallIds = new Set()
@@ -932,7 +1001,9 @@ function buildFoldedResponsesBody(body, input, firstModelIdx, turns, protectedIt
   const foldedItems = []
   const keptTail = []
   for (let index = firstModelIdx; index < rawCutIdx; index++) {
-    if (protectedItems.has(index)) keptTail.push(input[index])
+    if (protectedItems.has(index)) {
+      keptTail.push(retainedInstructions.get(index) || input[index])
+    }
     else foldedItems.push(input[index])
   }
   for (let index = rawCutIdx; index < input.length; index++) {
@@ -965,15 +1036,16 @@ function compactResponsesBody(body, opts, ctx, useTokens) {
   if (firstModelIdx < 0 || (!useTokens && totalTurns <= opts.maxTurns)) return undefined
 
   const protectedItems = new Set()
+  const retainedInstructions = selectRetainedInstructions(input, firstModelIdx, input.length)
   let cutTurns
   let segment
   if (useTokens) {
     let latestUser = -1
     for (let index = firstModelIdx; index < input.length; index++) {
       const role = input[index] && input[index].role
-      if (role === "system" || role === "developer") protectedItems.add(index)
       if (role === "user") latestUser = index
     }
+    for (const index of retainedInstructions.keys()) protectedItems.add(index)
     if (latestUser >= 0) protectedItems.add(latestUser)
     cutTurns = tokenBudgetCut(body, turns, protectedItems, opts)
     segment = `tokens-${cutTurns}`
@@ -984,7 +1056,7 @@ function compactResponsesBody(body, opts, ctx, useTokens) {
   }
   if (!cutTurns) return undefined
   const keptTurns = totalTurns - cutTurns
-  const nextBody = buildFoldedResponsesBody(body, input, firstModelIdx, turns, protectedItems, cutTurns, segment, opts)
+  const nextBody = buildFoldedResponsesBody(body, input, firstModelIdx, turns, protectedItems, cutTurns, segment, opts, retainedInstructions)
 
   if (opts.rotateCacheKey && typeof nextBody.prompt_cache_key === "string" && nextBody.prompt_cache_key) {
     nextBody.prompt_cache_key = `${nextBody.prompt_cache_key}-ep${segment}`
@@ -1004,25 +1076,27 @@ function guardCallResponsesBody(body, opts, ctx) {
   const { firstModelIdx, turns } = segmentResponsesInput(input)
   const totalTurns = turns.length
   let protectedItems = new Set()
+  const retainedInstructions = firstModelIdx >= 0
+    ? selectRetainedInstructions(input, firstModelIdx, input.length)
+    : new Map()
   let cutTurns = 0
   if (opts.callFoldEnabled && firstModelIdx >= 0 && totalTurns >= 2) {
     const baseProtected = new Set()
     let latestUser = -1
     for (let index = firstModelIdx; index < input.length; index++) {
       const role = input[index] && input[index].role
-      if (role === "system" || role === "developer") baseProtected.add(index)
       if (role === "user") latestUser = index
     }
+    for (const index of retainedInstructions.keys()) baseProtected.add(index)
     if (latestUser >= 0) baseProtected.add(latestUser)
     const turnCut = computeAlignedCallTurnCut(totalTurns, opts)
     cutTurns = callTokenBudgetCut(body, turns, baseProtected, turnCut, opts)
     if (cutTurns > 0) {
       const rawCutIdx = turns[cutTurns - 1].afterToolsEnd + 1
-      protectedItems = new Set()
+      protectedItems = new Set(retainedInstructions.keys())
       let lastFoldedUser = -1
       for (let index = firstModelIdx; index < rawCutIdx; index++) {
         const role = input[index] && input[index].role
-        if (role === "system" || role === "developer") protectedItems.add(index)
         if (role === "user") lastFoldedUser = index
       }
       const keptUsers = selectProtectedFoldedUsers(input, firstModelIdx, rawCutIdx, 2)
@@ -1042,6 +1116,7 @@ function guardCallResponsesBody(body, opts, ctx) {
       if (keptUsers.length === 0 && lastFoldedUser >= 0 && latestUser < rawCutIdx) {
         protectedItems.add(lastFoldedUser)
       }
+      cutTurns = callTokenBudgetCut(body, turns, protectedItems, cutTurns, opts)
     }
   }
 
@@ -1053,7 +1128,7 @@ function guardCallResponsesBody(body, opts, ctx) {
 
   let nextBody
   if (cutTurns > 0) {
-    nextBody = buildFoldedResponsesBody(body, input, firstModelIdx, turns, protectedItems, cutTurns, `call-${cutTurns}`, opts)
+    nextBody = buildFoldedResponsesBody(body, input, firstModelIdx, turns, protectedItems, cutTurns, `call-${cutTurns}`, opts, retainedInstructions)
     nextBody.prompt_cache_key = rotatedUuid
   } else {
     nextBody = { ...body, prompt_cache_key: rotatedUuid }
@@ -1116,7 +1191,8 @@ function buildFoldedChatBody(body, msgs, firstModelIdx, turns, cutTurns, epoch, 
   let foldedMsgs
   const keptTail = []
   if (preserveUsers) {
-    const protectedIdx = new Set()
+    const retainedInstructions = selectRetainedInstructions(msgs, firstModelIdx, rawCutIdx)
+    const protectedIdx = new Set(retainedInstructions.keys())
     let latestUser = -1
     for (let index = firstModelIdx; index < msgs.length; index++) {
       if (msgs[index] && msgs[index].role === "user") latestUser = index
@@ -1136,8 +1212,8 @@ function buildFoldedChatBody(body, msgs, firstModelIdx, turns, cutTurns, epoch, 
     foldedMsgs = []
     for (let index = firstModelIdx; index < rawCutIdx; index++) {
       const message = msgs[index]
-      if (protectedIdx.has(index) || (message && (message.role === "system" || message.role === "developer"))) {
-        keptTail.push(message)
+      if (protectedIdx.has(index)) {
+        keptTail.push(retainedInstructions.get(index) || message)
       } else {
         foldedMsgs.push(message)
       }

@@ -1,6 +1,6 @@
 {
   "name": "xingchi-turn-guard",
-  "version": "1.3.2",
+  "version": "1.3.3",
   "description": "Magpie gateway middleware with per-provider protection by turn count, estimated token usage, or session call-cap rotation.",
   "type": "module",
   "files": [
@@ -55,9 +55,9 @@
       "handoffKeepTurns": 12,
       "openMindsTokenBudget": 260000,
       "openMindsFoldStep": 50000,
-      "callPolicyVersion": 2,
+      "callPolicyVersion": 3,
       "callRotateMinutes": 0,
-      "callRotateTurns": 60,
+      "callRotateTurns": 75,
       "callFoldEnabled": true,
       "callFoldMaxTurns": 80,
       "callFoldKeepTurns": 20,

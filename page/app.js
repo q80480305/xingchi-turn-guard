@@ -11,9 +11,9 @@ const DEFAULTS = {
   handoffKeepTurns: 12,
   openMindsTokenBudget: 260000,
   openMindsFoldStep: 50000,
-  callPolicyVersion: 2,
+  callPolicyVersion: 3,
   callRotateMinutes: 0,
-  callRotateTurns: 60,
+  callRotateTurns: 75,
   callFoldEnabled: true,
   callFoldMaxTurns: 80,
   callFoldKeepTurns: 20,
@@ -224,7 +224,7 @@ function syncModeUI() {
       ? "已关闭定时切分（推荐），避免健康会话在未满 15 轮时被时钟提前切碎。"
       : `从会话创建起每满 ${callMinutes} 分钟兜底轮换（当前段未满 15 轮前暂缓切换）。`
   document.getElementById("call-turn-hint").textContent =
-    `每满 ${callTurns} 轮切换会话标识（建议 50–70 轮，确保远高于 15 轮合格线且留足重试余量不撞 100 次上限）。`
+    `每满 ${callTurns} 轮切换会话标识（推荐 75 轮，减少短尾段并留出 25 次重试余量）。`
   document.getElementById("call-fold-label").textContent =
     `长会话在轮换边界自动折叠历史（每段保持 ${keepMin}..${keepMax} 轮并保留真实用户提问，超 ${Math.round(currentCallFoldTokenBudget / 10000)} 万 token 时紧急兜底且不切新会话）`
 }
@@ -381,6 +381,10 @@ function renderProviderChips() {
 
 function fillForm(raw) {
   const src = raw && typeof raw === "object" ? raw : {}
+  const isPreviousCallDefaults =
+    Number(src.callPolicyVersion) === 2 &&
+    parseInt(String(src.callRotateMinutes ?? ""), 10) === 0 &&
+    parseInt(String(src.callRotateTurns ?? ""), 10) === 60
   const isLegacyCallDefaults =
     !src.callPolicyVersion &&
     parseInt(String(src.callRotateMinutes ?? ""), 10) === 15 &&
@@ -395,6 +399,10 @@ function fillForm(raw) {
     ...(isLegacyCallDefaults ? {
       callPolicyVersion: DEFAULTS.callPolicyVersion,
       callRotateMinutes: DEFAULTS.callRotateMinutes,
+      callRotateTurns: DEFAULTS.callRotateTurns,
+    } : {}),
+    ...(isPreviousCallDefaults ? {
+      callPolicyVersion: DEFAULTS.callPolicyVersion,
       callRotateTurns: DEFAULTS.callRotateTurns,
     } : {}),
     ...(isLegacyFoldDefaults ? {
@@ -449,7 +457,7 @@ function fillForm(raw) {
   document.getElementById("hosts-input").value = (Array.isArray(o.hostPatterns) ? o.hostPatterns : DEFAULTS.hostPatterns).join(", ")
   syncModeUI()
   renderProviderChips()
-  return isLegacyCallDefaults || isLegacyFoldDefaults
+  return isLegacyCallDefaults || isLegacyFoldDefaults || isPreviousCallDefaults
 }
 
 function collectForm() {
